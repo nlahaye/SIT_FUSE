@@ -1,0 +1,284 @@
+# =============================================================================
+# SIT-FUSE smoke / fire encoder sweep pilot (TEMPO + GOES-18, Park Fire window)
+#
+#   cd /home/nlahaye/SIT_FUSE/src/sit_fuse/train
+#   python -m sit_fuse.train.encoder_sweep.plan_encoder_sweep plan encoder_sweep/encoder_sweep.smoke_pilot.yaml
+#   python -m sit_fuse.local_launcher list /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/plan/encoder_sweep.plan.yaml
+#   python -m sit_fuse.local_launcher run  /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/plan/encoder_sweep.plan.yaml
+# (or `plan ... --run`). Re-plan + re-run after any registry change; finished work is skipped.
+#
+# Lines marked CHECK are paths / names to confirm on the machine before the first run.
+# =============================================================================
+name: smoke_fire_encoder_sweep_pilot
+sweep_root: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT
+weights_root: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/weights
+train_dir: /home/nlahaye/SIT_FUSE/src/sit_fuse/train
+rep_taxonomy: /home/nlahaye/Rep_Taxonomy
+python: python
+plan_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/plan/encoder_sweep.plan.yaml
+baseline_arm: dbn_prod
+
+launcher:
+  state_dir: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/launch
+  gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+  cpus: 48
+  pin_cpus: true
+  nice: 5
+
+# Small but representative window: Park Fire, 7 days (smoke + fire, day / night, plume growth and decay).
+# The window must contain dev, calibration and holdout scenes of the pinned production splits (plan stops
+# otherwise). Enable la_fires_2025 for a second event (winter, coastal, Santa Ana) and between-event CIs.
+window:
+  events:
+    park_fire_2024: {start: 2024-07-25, end: 2024-07-31}
+    la_fires_2025: {start: 2025-01-09, end: 2025-01-12, enabled: false}
+
+defaults:
+  model_overrides:
+    logger: {use_wandb: false}
+
+sensors:
+  goes:
+    model_yaml: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/model/goes_tempo_test_3.yaml   # GOES_TEMPO_UPDATED encoder
+    export_template: goes18/g18_export_smoke.yaml
+    file_date: {regex: "_s(\\d{7})", format: "%Y%j"}
+    every_minutes: 30                       # window matchups thinned to one scene per 30 min (per product / event)
+    products:
+      smoke: {uq_config: goes18/g18_uq_config_smoke_recal.yaml}   # CHECK: recalibrated smoke config name
+      fire: {uq_config: goes18/g18_uq_config_fire.yaml}
+    tiled_overrides: {}
+    arm_overrides: {}
+  tempo:
+    model_yaml: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/model/tempo_v04_st_bb.yaml
+    export_template: export_config.example.yaml
+    file_date: {regex: "(\\d{8})T", format: "%Y%m%d"}
+    products:
+      smoke: {uq_config: uq_config.example.yaml}
+      fire: {uq_config: uq_config.example.fire.yaml}
+    tiled_overrides:
+      encoder: {subset_training: 5000}       # 16 x 16 x 1778 tiles: keep the tile subset in RAM
+    arm_overrides: {}
+
+# Arm order = training order within a sensor (train.max_concurrent chains per sensor).
+# kinds: production (no training / export) | retrain (model_overrides on the sensor model YAML) | external
+# (model_yaml: {goes: ..., tempo: ...} of an already trained SIT-FUSE model). Add encoders here and re-plan.
+arms:
+  dbn_prod: {kind: production}
+  dbn_win: {kind: retrain, seed: 0, model_overrides: {}}         # same DBN, window data: fair baseline
+  dbn_seed1: {kind: retrain, seed: 1, model_overrides: {}}       # dbn_seed1 vs dbn_win = retraining floor
+  pca:
+    kind: retrain
+    model_overrides:
+      encoder_type: pca
+      encoder: {subset_training: 2000000}
+  conv_dbn:
+    kind: retrain
+    model_overrides:
+      encoder_type: conv_dbn
+      data: {tile: true, tile_center_crop: true, min_valid_fraction: 0.5}
+      dbn:
+        model_type: gaussian
+        dbn_arch: [[50, 100], [[3, 3], [3, 3]]]
+        gibbs_steps: [1, 1]
+        temp: [1, 1]
+        normalize_learnergy: [true, true]
+        batch_normalize: [true, true]
+        stride: [1, 1]
+        padding: [1, 1]
+      encoder:
+        tiled: true
+        subset_training: 200000
+        training:
+          learning_rate: [0.00005, 0.00005]
+          momentum: [0.95, 0.95]
+          weight_decay: [0.0001, 0.0001]
+          nesterov_accel: [true, true]
+          batch_size: 128
+          epochs: 30
+          stratify_data: {kmeans: false}
+      cluster: {fusion_dim: 900}
+  byol:
+    kind: retrain
+    model_overrides:
+      encoder_type: byol
+      data: {tile: true}
+      byol:
+        model_type: GCN
+        hidden_layer: layer4
+        hidden_layer_instance: layer4
+        projection_size: 512
+        projection_hidden_size: 1024
+        moving_average_decay: 0.99
+        ppm_num_layers: 1
+        ppm_gamma: 2
+        distance_thres: 0.7
+        similarity_temperature: 0.3
+        alpha: 1.0
+        use_pixpro: false
+        cutout_ratio_range: [0.6, 0.8]
+      encoder:
+        tiled: true
+        subset_training: 100000
+        training:
+          weight_decay: 0.05
+          momentum: 0.996
+          momentum_start_end: [0.996, 1.0]
+          stratify_data: {kmeans: false}
+          learning_rate: 0.001
+          batch_size: 64
+          epochs: 20
+  ijepa:
+    kind: retrain
+    model_overrides:
+      encoder_type: ijepa
+      data: {tile: true, tile_center_crop: true, min_valid_fraction: 0.5}
+      ijepa:
+        patch_size: 1
+        embed_dim: 512
+        encoder_heads: 3
+        encoder_depth: 6
+        decoder_depth: 5
+        target_aspect_ratio: [0.75, 1.5]
+        target_scale: [0.15, 0.2]
+        context_aspect_ratio: 1
+        context_scale: [0.85, 1.0]
+        number_target_blocks: 6
+      encoder:
+        tiled: true
+        subset_training: 100000
+        training:
+          weight_decay: 0.05
+          momentum: 0.996
+          momentum_start_end: [0.996, 1.0]
+          stratify_data: {kmeans: false}
+          learning_rate: 0.0001
+          batch_size: 100
+          epochs: 20
+      cluster: {feature_maps: [0, 1, 2]}
+  mae:
+    kind: retrain
+    model_overrides:
+      encoder_type: mae
+      data: {tile: true, tile_center_crop: true, min_valid_fraction: 0.5}
+      mae:
+        patch_size: 1
+        embed_dim: 1024
+        encoder_heads: 4
+        encoder_depth: 8
+        decoder_depth: 8
+        decoder_dim: 512
+        masking_ratio: 0.5
+      encoder:
+        tiled: true
+        subset_training: 100000
+        training:
+          weight_decay: 0.05
+          momentum: 0.996
+          momentum_start_end: [0.996, 1.0]
+          stratify_data: {kmeans: false}
+          learning_rate: 0.0001
+          batch_size: 64
+          epochs: 20
+      cluster: {feature_maps: [1, 3, 5, 7]}
+  rtdbn: {kind: retrain, enabled: false, model_overrides: {}}    # placeholder: fill from the HAB rtdbn arm
+  # example external encoder (already trained with SIT-FUSE):
+  # gfm_x: {kind: external, model_yaml: {goes: /path/goes_gfm_x.yaml, tempo: /path/tempo_gfm_x.yaml}}
+
+train:
+  cpus: 5
+  max_concurrent: {goes: 4, tempo: 4}       # parallel training chains per sensor (one GPU each)
+
+uq:
+  models: [hist_gradient_boosting, hard_assignment]
+  features_shards: 4
+  inference_shards: 4
+  resources: {features: 2, train: 6, train_workers: 6, infer: 2, evaluate: 2}
+  overrides: {}                             # dotted keys applied to every arm UQ config
+
+export:
+  files_per_shard: 24
+  cpus: 6
+
+analysis:
+  model: hist_gradient_boosting
+  splits: [holdout, calibration]            # lattice / composites / conditional
+  stratify_splits: [holdout]                # skill by stratum
+  reference: primary                        # or consensus (smoke)
+  layer_shards: 4
+  conditional_cpus: 8
+  composite_label: parent
+  sampling: {stride: 4, max_per_scene: 20000, positive_fraction: 0.5, require_reference: true}
+  bootstrap: {n: 200, block_hours: 3, tile_deg: 1.0}
+  strata:
+    solar_zenith: {bins: [0, 60, 80, 90, 180], labels: [day, low_sun, twilight, night]}
+    no2_ecf: {bins: [0, 0.1, 0.3, 1.01], labels: [clear, partly, cloudy]}
+    no2_vcd: {quantiles: [0, 0.5, 0.9, 1.0], labels: [background, elevated, plume]}
+    hms_density: {categorical: true, labels: {0: none, 1: light, 2: medium, 3: heavy}}
+    firms_dist_km: {bins: [0, 5, 25, 100, 100000], labels: [near_fire, local, regional, far]}
+    edge_km: {bins: [-100000, -5, 0, 5, 25, 100000], labels: [core, edge_in, edge_out, near, far]}
+    water: {categorical: true, labels: {0: land, 1: water}}
+  layers:
+    goes: &layers
+      - {name: solar, kind: solar}
+      - name: no2                           # TEMPO NO2 L3: tropospheric VCD (QA 0) + effective cloud fraction
+        kind: no2_l3
+        dir: /data/nlahaye/remoteSensing/NO2_L3                  # CHECK
+        max_dt_minutes: 45
+        qa_max: 0
+      - name: hms_density                   # HMS smoke density (analyst product; strata only)
+        kind: raster
+        role: stratum
+        categorical: true
+        products: [smoke]
+        dir: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/hms_out/rasters/smoke   # CHECK
+        glob: "*.tif"
+        time_regex: "(\\d{8})"
+        time_format: "%Y%m%d"
+        daily: true
+        nodata: 255
+      - name: firms                         # FIRMS detections: distance to fire, nearby FRP (smoke: predictor)
+        kind: points
+        products: [smoke]
+        files: ["/data/nlahaye/remoteSensing/FIRMS_Fire_Lines/fire_*.csv"]
+        window_hours: 12
+        radius_km: 10
+      - name: firms                         # fire: FIRMS is close to the reference -> strata only
+        kind: points
+        role: stratum
+        products: [fire]
+        files: ["/data/nlahaye/remoteSensing/FIRMS_Fire_Lines/fire_*.csv"]
+        window_hours: 3
+        radius_km: 5
+      - name: fdcc_mask                     # ABI FDC fire mask category (fire strata)
+        kind: raster
+        role: stratum
+        categorical: true
+        products: [fire]
+        dir: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/goes_fdcc_fire/rasters
+        glob: "fdcc_fire_mask_*.tif"
+        time_regex: "(\\d{8}T\\d{6})Z"
+        time_format: "%Y%m%dT%H%M%S"
+        max_dt_minutes: 5
+      - name: water                         # water == no fire / smoke contrast surface
+        kind: vector_static
+        role: stratum
+        path: /data/nlahaye/remoteSensing/ancillary/ne_10m_ocean_lakes.gpkg   # CHECK: any ocean / lake polygons
+      - {name: edge_km, kind: ref_edge, max_km: 500}
+    tempo: *layers
+
+  embed:
+    product: smoke                          # Rep_Taxonomy pixels: smoke lattice of each sensor
+    splits: [holdout]
+    max_per_scene: 3000
+    every: 1
+    max_rows: 60000
+    rt_cpus: 8
+    seed_floor: [dbn_seed1, dbn_win]
+    cross_sensor: {enabled: true, sensors: [tempo, goes], max_dt_minutes: 10, max_km: 3.0}
+
+bench:                                      # exclusive (whole-node) timing of head export, after everything
+  enabled: true
+  n_scenes: 6
+
+resources:
+  ledger: {country: USA, region: california, ewif: 3.14, wue-site: 0, pue: 1.0}
