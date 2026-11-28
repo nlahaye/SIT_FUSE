@@ -6,7 +6,9 @@
 # NO2 rasters: one per TEMPO NO2 L3 scan (case oregon_0726, which also covers the Big Grass box), held causally
 # up to 60 min under the 30-min GOES frames. Standard mask: QA = 0 and eff_cloud_fraction < 0.1 (V04);
 # smoke-aware: + cloud-screened cells under fused smoke (class 3, white outline). Orange outline: cells within
-# fire.buffer_km of SIT-FUSE fire (near_fire band; marks only, the mask is unchanged). TEMPO RGBs: the held scan.
+# fire.buffer_km of SIT-FUSE fire (near_fire band; marks only, the mask is unchanged). TEMPO RGBs: the held scan
+# (latest with a TEMPO product, as in the anim30 smoke / fire configs). TEMPO smoke + fire and fused smoke + fire
+# panels use the same products as anim30_oregon_0726.yaml.
 name: no2_big_grass0726_30min
 output_dir: /data/nlahaye/output/Learnergy/ANIMATIONS/OR0726_30MIN_TS/no2_big_grass0726_30min
 cache_dir: /data/nlahaye/output/Learnergy/ANIMATIONS/OR0726_30MIN_TS/_cache
@@ -43,15 +45,20 @@ fields:                           # no2_smoke_cloud_mask.py rasters (no2_smoke_m
   no2_added:  {dir: /data/nlahaye/output/Learnergy/FUSION/NO2_SMOKE_MASK_OR0726/rasters/oregon_0726, glob: "TEMPO_NO2_L3_*.tif", band: vertical_column_troposphere, mask_band: mask_class, mask_values: [3], style: no2_recovered}
   no2_fire:   {dir: /data/nlahaye/output/Learnergy/FUSION/NO2_SMOKE_MASK_OR0726/rasters/oregon_0726, glob: "TEMPO_NO2_L3_*.tif", band: vertical_column_troposphere, mask_band: near_fire, mask_values: [1], style: no2_fire}   # near-fire marks (mask unchanged)
 products:
+  tempo_smoke: {geo_dir: /data/nlahaye/output/Learnergy/PRODUCTION_2026_07/tempo_smoke/geo, manifest: /data/nlahaye/output/Learnergy/PRODUCTION_2026_07/tempo_smoke/geo/geo_products_manifest.json, model: hist_gradient_boosting, product: smoke, sensor: tempo}   # CHECK
+  tempo_fire:  {geo_dir: /data/nlahaye/output/Learnergy/SF_TEMPO_V04/UQ_FIRE/geo, manifest: /data/nlahaye/output/Learnergy/SF_TEMPO_V04/UQ_FIRE/geo/geo_products_manifest.json, model: hist_gradient_boosting, product: fire, sensor: tempo}
   fused_smoke: {geo_dir: /data/nlahaye/output/Learnergy/PRODUCTION_2026_07_OR0726_SMOKE/fusion_smoke/fine, model: fused, product: smoke, sensor: fused}
   # TEMPO-style GOES fire (UQ_FIRE_TS2026 model), 30-min production (interim RF30 output: ANIMATIONS/OR0726_30MIN)
   goes_fire:   {geo_dir: /data/nlahaye/output/Learnergy/PRODUCTION_2026_07_OR0726_FIRE_TS/goes_fire/geo, manifest: /data/nlahaye/output/Learnergy/PRODUCTION_2026_07_OR0726_FIRE_TS/goes_fire/geo/geo_products_manifest.json, model: hist_gradient_boosting, product: fire, sensor: goes}
+  fused_fire:  {geo_dir: /data/nlahaye/output/Learnergy/PRODUCTION_2026_07_OR0726_FIRE_TS/fusion_fire_ts/fine, model: fused, product: fire, sensor: fused}
 
-ncols: 3
+ncols: 4                         # row 1: TEMPO + GOES context and smoke / fire products; row 2: TEMPO UV + NO2
 panels:
   - {title: TEMPO RGB, obs: tempo_rgb, overlays: []}
-  - {title: TEMPO UV RGB, obs: tempo_uv_rgb, overlays: []}
+  - {title: TEMPO smoke + fire, obs: tempo_rgb, overlays: [tempo_smoke, tempo_fire]}
   - {title: GOES ABI + fused smoke + GOES fire, obs: goes, overlays: [fused_smoke, goes_fire]}
+  - {title: Fused smoke + fire (GOES grid), obs: goes, overlays: [fused_smoke, fused_fire]}
+  - {title: TEMPO UV RGB, obs: tempo_uv_rgb, overlays: []}
   - {title: "NO2, standard cloud mask (ECF)", obs: tempo_rgb, overlays: [no2_cloud, no2_fire]}
   - {title: "NO2, smoke-aware cloud mask", obs: tempo_rgb, overlays: [no2_smoke, no2_fire]}
   - {title: NO2 recovered under smoke only, obs: tempo_rgb, overlays: [no2_added, no2_fire]}
