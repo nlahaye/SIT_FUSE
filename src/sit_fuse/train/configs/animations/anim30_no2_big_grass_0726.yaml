@@ -26,12 +26,14 @@ frames:
   tempo_day_shift_hours: -6
 
 observations:
-  tempo_rgb:    {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .RGB.tif}
-  tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .UV_RGB.tif}
+  tempo_rgb:    {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .RGB.tif}
+  tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .UV_RGB.tif}
   goes:
+    pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.RGB.tif"
+    bands: {blue: 1, red: 2, veggie: 3, ir: 4}
     dir: [/data/nlahaye/remoteSensing/GOES_TEMPO/new_data, /data/nlahaye/remoteSensing/GOES_TEMPO/new_data]   # CHECK
-    pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.tif"   # 4-band stand-ins: "OR_ABI-L1b-RadC-M6C01_G18_s*.RGB.tif"
-    bands: {blue: 1, red: 2, veggie: 3, ir: 13}   # 4-band stand-ins: {blue: 1, red: 2, veggie: 3, ir: 4}
+    #pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.tif"
+    #bands: {blue: 1, red: 2, veggie: 3, ir: 13}
     gamma: 2.2
     night: ir
 
