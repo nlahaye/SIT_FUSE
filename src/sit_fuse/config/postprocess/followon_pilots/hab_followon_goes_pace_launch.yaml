@@ -74,8 +74,15 @@ vars:
 
 jobs:
   # HAB YAMLs: goes18_daily, goes18_h16..h23, pace_l3m_4km, pace_l2g_1km, pace_zs_1km (pilot_variants.yaml)
+  # The launcher's done marker is keyed by the command string, not the spec contents: the explicit checks
+  # below make the job fail if {cfg}/pilot_variants.yaml is an older spec, and change the command (and so
+  # its marker) whenever the variant set changes.
   - name: variants
-    cmd: "{py} -m {fo}.variants hab -s {cfg}/pilot_variants.yaml"
+    cmd: >-
+      {py} -m {fo}.variants hab -s {cfg}/pilot_variants.yaml &&
+      for v in goes18_daily goes18_h16 goes18_h17 goes18_h18 goes18_h19 goes18_h20 goes18_h21 goes18_h22
+      goes18_h23 pace_l3m_4km pace_l2g_1km pace_zs_1km; do test -s {pil}/$v/hab_$v.yaml ||
+      {{ echo "missing {pil}/$v/hab_$v.yaml: {cfg}/pilot_variants.yaml is not the current spec" >&2; exit 1; }}; done
     cpus: 1
     gpu: 0
     priority: 3

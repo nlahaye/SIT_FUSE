@@ -1,0 +1,305 @@
+"""
+Copyright [2022-26], by the California Institute of Technology and Chapman University.
+ALL RIGHTS RESERVED. United States Government Sponsorship acknowledged.
+
+Encoder embeddings at the geo_layers lattice pixels, paired views for Rep_Taxonomy, and encoder FLOPs, for the
+smoke / fire encoder sweep. Reuses the HAB follow-on helpers (sit_fuse.pipelines.habs.followon.embed_views:
+select_tile_pixels, embed_scene, embed_scene_tiled, block_groups; encoder_cost: _params, _encoder_part, _flops).
+
+    export  -y <arm model YAML> --matchup <arm window matchup> --layers <geo_layers dir> --name <arm>_<sensor>
+            --out <dir>      one <name>.<pair_id>.npz per scene: row, col, lat, lon, time, embed (float16),
+                             parent, maxprob; pixels = the lattice pixels of the scene (same for every arm)
+    pair    --view name=dir ... --layers <dir> --out bundle.npz [--cross other_name=dir --cross-layers <dir>]
+            same sensor: rows = (pair_id, row, col) present in every view; targets = geophysical layers + reference
+            cross sensor (TEMPO <-> GOES): each row of the first sensor paired with the nearest pixel of the other
+            sensor's nearest scan (<= --max-dt-minutes, <= --max-km)
+    cost    -y <arm model YAML> --matchup <...> --name <arm>_<sensor> --out <dir>   -> <name>.flops.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))          # train/
+
+LOG = logging.getLogger("encoder_sweep_embed")
+R_EARTH = 6371.0088
+
+
+def _sf_yaml(path):
+    from sit_fuse.compute_resources import apply_compute_limits
+    from sit_fuse.train.classifier_utils import load_yaml
+    y = load_yaml(path)
+    apply_compute_limits(y)
+    return y
+
+
+def _entries(matchup):
+    """pair_id -> sit_fuse_input entry of the matchup records."""
+    from sit_fuse.train.classifier_utils import load_yaml
+    out = {}
+    for r in load_yaml(matchup).get("matchups", []):
+        e = r.get("sit_fuse_input") or r.get("sit_fuse_context_free")
+        pid = str(r.get("scene_id") or r.get("pair_id"))
+        if e is not None:
+            out[pid] = e
+    return out
+
+
+# ----------------------------------------------------------------------------- export
+def cmd_export(a):
+    from sit_fuse.datasets.dataset_utils import get_prediction_dataset
+    from sit_fuse.inference.generate_output import prep_model
+    from sit_fuse.pipelines.habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
+    sf_yaml = _sf_yaml(a.yaml)
+    tiled = bool(sf_yaml["data"].get("tile", False))
+    L = pd.read_parquet(Path(a.layers) / "layers.parquet", columns=["pair_id", "row", "col", "lat", "lon", "time"])
+    if a.splits:
+        S = pd.read_parquet(Path(a.layers) / "layers.parquet", columns=["pair_id", "classifier_split"])
+        L = L[S.classifier_split.isin(a.splits).to_numpy()]
+    entries = _entries(a.matchup)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    model, n_done = None, 0
+    scenes = sorted(L.pair_id.unique())
+    if a.every > 1:
+        scenes = scenes[::a.every]
+    for pid in scenes:
+        f = out / f"{a.name}.{pid}.npz"
+        if (f.exists() and not a.overwrite) or pid not in entries:
+            continue
+        g = L[L.pair_id == pid]
+        if a.max_per_scene and len(g) > a.max_per_scene:
+            g = g.sample(a.max_per_scene, random_state=a.seed)
+        want = pd.MultiIndex.from_arrays([g.row.to_numpy(), g.col.to_numpy()])
+        data = get_prediction_dataset(sf_yaml, entries[pid])[0]
+        if data is None or data.data_full is None:
+            continue
+        if model is None:
+            model = prep_model(sf_yaml)
+            model.eval()
+        coord = np.asarray(data.targets_full)
+        li, si = (1, 2) if coord.shape[1] > 2 else (0, 1)
+        if tiled:
+            from sit_fuse.train.export_head_outputs import _scene_hw, _valid_tiles, tile_margin
+            thw = tuple(int(v) for v in data.data_full.shape[2:4])
+            fi, r, c = select_tile_pixels(coord, thw, 1, 0, a.seed, margin=tile_margin(sf_yaml, thw),
+                                          valid=_valid_tiles(data, thw), scene_hw=_scene_hw(data, thw))
+            k = pd.MultiIndex.from_arrays([r, c]).isin(want)
+            if not k.any():
+                continue
+            fi, r, c = fi[k], r[k], c[k]
+            E, lab, mp = embed_scene_tiled(model, data, fi, thw, a.batch_size)
+        else:
+            rr, cc = coord[:, li].astype(int), coord[:, si].astype(int)
+            idx = np.flatnonzero(pd.MultiIndex.from_arrays([rr, cc]).isin(want))
+            if idx.size == 0:
+                continue
+            E, lab, mp = embed_scene(model, data, idx, False, a.batch_size)
+            r, c = rr[idx], cc[idx]
+        geo = g.set_index(["row", "col"]).loc[list(zip(r, c))]
+        t = pd.Timestamp(g.time.iloc[0]).isoformat() if pd.notna(g.time.iloc[0]) else ""
+        tmp = f.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, pair_id=pid, time=t, row=r.astype(np.int32), col=c.astype(np.int32),
+                            lat=geo.lat.to_numpy(np.float32), lon=geo.lon.to_numpy(np.float32),
+                            embed=E.astype(np.float16), parent=lab, maxprob=mp)
+        os.replace(tmp, f)
+        n_done += 1
+    with open(out / f"{a.name}.meta.json", "w") as fh:
+        json.dump({"name": a.name, "model_yaml": a.yaml, "model_dir": sf_yaml["output"]["out_dir"], "tiled": tiled,
+                   "layers": a.layers, "n_scenes": len(scenes), "max_per_scene": a.max_per_scene}, fh, indent=1)
+    LOG.info("%s: %d new scenes", a.name, n_done)
+
+
+def load_view(d, name):
+    parts = []
+    for f in sorted(Path(d).glob(f"{name}.*.npz")):
+        if f.name.endswith(".tmp.npz"):
+            continue
+        with np.load(f) as z:
+            pid = str(z["pair_id"])
+            parts.append(pd.DataFrame({"key": [f"{pid}|{r}|{c}" for r, c in zip(z["row"], z["col"])],
+                                       "pair_id": pid, "time": str(z["time"]), "lat": z["lat"], "lon": z["lon"],
+                                       "parent": z["parent"], "maxprob": z["maxprob"],
+                                       "embed": list(z["embed"].astype(np.float32))}))
+    if not parts:
+        raise FileNotFoundError(f"no {name}.*.npz in {d}")
+    return pd.concat(parts, ignore_index=True).drop_duplicates("key").set_index("key")
+
+
+def _targets(layer_dir, keys, prefix="", min_cov=0.98):
+    from sit_fuse.train.classifier_utils import load_json
+    L = pd.read_parquet(Path(layer_dir) / "layers.parquet")
+    cols = load_json(Path(layer_dir) / "layers_meta.json").get("columns", {})
+    L.index = L.pair_id.astype(str) + "|" + L.row.astype(str) + "|" + L.col.astype(str)
+    L = L.loc[keys]
+    cand = {c: L[c].to_numpy(float) for c, m in cols.items() if c in L and not m.get("categorical")}
+    cand.update({c: np.where(L[c].to_numpy(float) >= 0, L[c].to_numpy(float), np.nan)
+                 for c in L.columns if c.startswith("ref_")})
+    out, cov = {}, {}
+    for c, v in cand.items():                     # probes need complete targets: keep >= min_cov, fill the rest
+        v = np.where(np.isfinite(v), v, np.nan)
+        cov[c] = float(np.isfinite(v).mean())
+        if cov[c] >= min_cov:
+            out[f"{prefix}{c}"] = np.where(np.isfinite(v), v, np.nanmedian(v))
+    return out, L, cov
+
+
+def cmd_pair(a):
+    if a.rep_taxonomy:
+        sys.path.insert(0, a.rep_taxonomy)
+    from reptaxonomy.intercompare.paired_views import save_bundle
+    from sit_fuse.pipelines.habs.followon.embed_views import block_groups
+    views = {n: load_view(d, n) for n, d in (s.split("=", 1) for s in a.view)}
+    common = None
+    for v in views.values():
+        common = v.index if common is None else common.intersection(v.index, sort=False)
+    if common is None or len(common) == 0:
+        raise ValueError("views share no (scene, row, col) rows")
+    first = next(iter(views.values())).loc[common]
+    if a.cross:
+        from sklearn.neighbors import BallTree
+        other = {n: load_view(d, n) for n, d in (s.split("=", 1) for s in a.cross)}
+        oc = None
+        for v in other.values():
+            oc = v.index if oc is None else oc.intersection(v.index, sort=False)
+        o0 = next(iter(other.values())).loc[oc]
+        ot = pd.to_datetime(o0.groupby("pair_id").time.first(), utc=True)
+        rows_a, rows_b = [], []
+        for pid, g in first.groupby("pair_id"):
+            t = pd.to_datetime(g.time.iloc[0], utc=True)
+            if pd.isna(t) or ot.empty:
+                continue
+            dt = np.abs((ot - t).dt.total_seconds()) / 60
+            if dt.min() > a.max_dt_minutes:
+                continue
+            ob = o0[o0.pair_id == dt.idxmin()]
+            tree = BallTree(np.deg2rad(ob[["lat", "lon"]].to_numpy(float)), metric="haversine")
+            d, i = tree.query(np.deg2rad(g[["lat", "lon"]].to_numpy(float)), k=1)
+            ok = d[:, 0] * R_EARTH <= a.max_km
+            rows_a += list(g.index[ok])
+            rows_b += list(ob.index[i[ok, 0]])
+        if not rows_a:
+            raise ValueError("no cross-sensor pixel pairs within the time / distance tolerance")
+        keep = ~pd.Index(rows_b).duplicated()
+        rows_a, rows_b = list(np.asarray(rows_a)[keep]), list(np.asarray(rows_b)[keep])
+        common, first = pd.Index(rows_a), first.loc[rows_a]
+        for n, v in other.items():
+            views[n] = v.loc[rows_b].set_axis(common)
+    if a.max_rows and len(common) > a.max_rows:
+        scenes = first.pair_id.drop_duplicates().sample(frac=1.0, random_state=a.seed)
+        n_per = first.groupby("pair_id").size()
+        keep = scenes[np.cumsum(n_per.loc[scenes].to_numpy()) <= a.max_rows]
+        common = first.index[first.pair_id.isin(keep)]
+        first = first.loc[common]
+    targets, L, cov = _targets(a.layers, common, min_cov=a.min_target_coverage)
+    dates = pd.Series(pd.to_datetime(first.time.to_numpy(), utc=True, errors="coerce").strftime("%Y%m%d"))  # UTC observing day
+    groups = block_groups(pd.Series(dates.to_numpy()), first.lat.to_numpy(), first.lon.to_numpy(), 1, a.tile_deg)
+    arr = {n: np.stack(v.loc[common, "embed"].to_numpy()).astype(np.float32) for n, v in views.items()}
+    labels = {n: v.loc[common, "parent"].to_numpy().astype(np.int64) for n, v in views.items()}
+    targets.update({f"maxprob_{n}": v.loc[common, "maxprob"].to_numpy(float) for n, v in views.items()})
+    save_bundle(a.out, np.asarray(common), groups, arr, labels, targets, domain=None)
+    meta = {"views": list(views), "n_rows": int(len(common)), "n_groups": int(len(set(groups))),
+            "n_scenes": int(first.pair_id.nunique()), "targets": sorted(targets), "cross": bool(a.cross),
+            "target_coverage": cov, "dropped_targets": sorted(k for k, v in cov.items() if v < a.min_target_coverage)}
+    with open(str(a.out) + ".json", "w") as fh:
+        json.dump(meta, fh, indent=1)
+    LOG.info("bundle %s: %s", a.out, meta)
+
+
+# ----------------------------------------------------------------------------- cost
+def cmd_cost(a):
+    import torch
+    from sit_fuse.datasets.dataset_utils import get_prediction_dataset
+    from sit_fuse.inference.generate_output import prep_model
+    from sit_fuse.pipelines.habs.followon.encoder_cost import _encoder_part, _flops, _params
+    from sit_fuse.pipelines.habs.hab_inference_pipeline import _device
+    from sit_fuse.pipelines.habs.uq.hab_head_export import _embed
+    sf_yaml = _sf_yaml(a.yaml)
+    tiled = bool(sf_yaml["data"].get("tile", False))
+    data = None
+    for e in _entries(a.matchup).values():
+        data = get_prediction_dataset(sf_yaml, e)[0]
+        if data is not None and data.data_full is not None:
+            break
+    if data is None or data.data_full is None:
+        raise SystemExit("no readable scene")
+    model = prep_model(sf_yaml)
+    model.eval()
+    x = torch.as_tensor(np.asarray(data.data_full[:a.batch]), dtype=torch.float32, device=_device(model))
+    pix = int(x.shape[0]) * (int(x.shape[2]) * int(x.shape[3]) if tiled and x.ndim == 4 else 1)
+
+    class _Enc(torch.nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+
+        def forward(self, xx):
+            return _embed(self.m, xx)
+
+    with torch.no_grad():
+        f_enc, m_enc = _flops(_Enc(model), x)
+        f_all, m_all = _flops(model, x)
+        e = _embed(model, x)
+    enc = _encoder_part(model)
+    rec = {"arm": a.name, "model_yaml": a.yaml, "model_dir": sf_yaml["output"]["out_dir"], "tiled": tiled,
+           "input_shape": list(x.shape), "pixels_in_batch": pix, "embed_dim": int(e.reshape(e.shape[0], -1).shape[1]),
+           "params_total": _params(model), "params_encoder": _params(enc) if enc is not None else None,
+           "flops_encoder_batch": f_enc, "flops_total_batch": f_all,
+           "flops_per_pixel": (f_enc / pix) if f_enc else None, "macs_per_pixel": (m_enc / pix) if m_enc else None,
+           "flops_total_per_pixel": (f_all / pix) if f_all else None,
+           "macs_total_per_pixel": (m_all / pix) if m_all else None}
+    os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, f"{a.name}.flops.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+    LOG.info("%s", rec)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("export")
+    e.add_argument("-y", "--yaml", required=True)
+    e.add_argument("--matchup", required=True)
+    e.add_argument("--layers", required=True)
+    e.add_argument("--name", required=True)
+    e.add_argument("--out", required=True)
+    e.add_argument("--splits", nargs="*", default=None)
+    e.add_argument("--max-per-scene", type=int, default=5000)
+    e.add_argument("--every", type=int, default=1, help="every n-th scene")
+    e.add_argument("--batch-size", type=int, default=None)
+    e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--overwrite", action="store_true")
+    q = sub.add_parser("pair")
+    q.add_argument("--view", action="append", required=True)
+    q.add_argument("--cross", action="append", default=None, help="other-sensor views name=dir")
+    q.add_argument("--layers", required=True, help="geo_layers dir of the first sensor (targets)")
+    q.add_argument("--out", required=True)
+    q.add_argument("--max-rows", type=int, default=60000)
+    q.add_argument("--max-dt-minutes", type=float, default=10.0)
+    q.add_argument("--max-km", type=float, default=3.0)
+    q.add_argument("--tile-deg", type=float, default=1.0)
+    q.add_argument("--seed", type=int, default=0)
+    q.add_argument("--rep-taxonomy", default=None)
+    q.add_argument("--min-target-coverage", type=float, default=0.98,
+                   help="layers with fewer non-missing rows are left out of the bundle targets (probes)")
+    c = sub.add_parser("cost")
+    c.add_argument("-y", "--yaml", required=True)
+    c.add_argument("--matchup", required=True)
+    c.add_argument("--name", required=True)
+    c.add_argument("--batch", type=int, default=64)
+    c.add_argument("--out", required=True)
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    {"export": cmd_export, "pair": cmd_pair, "cost": cmd_cost}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
