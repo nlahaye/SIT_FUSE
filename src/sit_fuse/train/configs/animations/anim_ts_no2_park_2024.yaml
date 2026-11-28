@@ -1,0 +1,73 @@
+# SIT-FUSE evaluation-period NO2 animation, 30-min frames: TEMPO NO2 with the standard and smoke-aware cloud masks
+# (no2_smoke_mask.park_la.yaml, case park_2024) plus TEMPO / GOES / fused smoke and fire, same layout as
+# anim30_no2_oregon_0726.yaml; products as in anim_ts_park_2024.yaml (evaluation runs: SF_TEMPO_V04, UQ_SMOKE_RECAL,
+# UQ_FIRE_TS2026, FUSION/UQ_SMOKE_RECAL_5MIN, FUSION/UQ_FIRE_TS). Daytime only (frames need a TEMPO NO2 scan);
+# one animation per day. Run from SIT_FUSE/src/sit_fuse/train (after the NO2 mask stage; plan_no2_park_la.yaml):
+#   python make_overlay_animations.py -c configs/animations/anim_ts_no2_park_2024.yaml --dry-run
+#   python make_overlay_animations.py -c configs/animations/anim_ts_no2_park_2024.yaml --workers 8 [--shard i/N]
+# Orange outline: NO2 cells within fire.buffer_km of SIT-FUSE fire (marks only, the mask is unchanged).
+name: ts_no2_park_2024
+output_dir: /data/nlahaye/output/Learnergy/ANIMATIONS/FULL_2026_TS/no2_park_2024
+cache_dir: /data/nlahaye/output/Learnergy/ANIMATIONS/FULL_2026_TS/_cache
+time_range: [2024-07-24T00:00:00Z, 2024-08-02T00:00:00Z]
+bbox: [-122.5, -119.0, 38.5, 41.0]
+resolution: 0.01
+split_by: day
+title: "Park Fire 2024: TEMPO NO2 with standard and smoke-aware cloud masks"
+frames:
+  base: goes                     # one frame per 30-min UTC bin (first GOES scene in the bin); TEMPO held causally
+  goes_every_minutes: 30         # first GOES scene per 30-min UTC bin (evaluation fusion / GOES fire at 30 min)
+  goes_window_minutes: 3
+  tempo_causal: true
+  tempo_max_age_minutes: 60
+  tempo_hold: product
+  require: [no2_smoke]            # frames with a TEMPO NO2 scan (daytime); GOES-only frames dropped
+  tempo_day_shift_hours: -6
+
+observations:
+  tempo_rgb:    {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .RGB.tif}
+  tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .UV_RGB.tif}
+  goes:
+    dir: [/data/nlahaye/remoteSensing/GOES_TEMPO/new_data, /data/nlahaye/remoteSensing/GOES_TEMPO/new_data_2026_07]   # CHECK
+    pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.tif"
+    bands: {blue: 1, red: 2, veggie: 3, ir: 13}
+    gamma: 2.2
+    night: ir
+
+fields:                           # no2_smoke_cloud_mask.py rasters (no2_smoke_mask.park_la.yaml)
+  no2_cloud:  {dir: /data/nlahaye/output/Learnergy/FUSION/NO2_SMOKE_MASK_PARK_LA/rasters/park_2024, glob: "TEMPO_NO2_L3_*.tif", band: no2_cloud_mask_only, style: no2_plain}
+  no2_smoke:  {dir: /data/nlahaye/output/Learnergy/FUSION/NO2_SMOKE_MASK_PARK_LA/rasters/park_2024, glob: "TEMPO_NO2_L3_*.tif", band: no2_smoke_aware_mask, mask_band: mask_class, mask_values: [3], style: no2}
+  no2_added:  {dir: /data/nlahaye/output/Learnergy/FUSION/NO2_SMOKE_MASK_PARK_LA/rasters/park_2024, glob: "TEMPO_NO2_L3_*.tif", band: vertical_column_troposphere, mask_band: mask_class, mask_values: [3], style: no2_recovered}
+  no2_fire:   {dir: /data/nlahaye/output/Learnergy/FUSION/NO2_SMOKE_MASK_PARK_LA/rasters/park_2024, glob: "TEMPO_NO2_L3_*.tif", band: vertical_column_troposphere, mask_band: near_fire, mask_values: [1], style: no2_fire}   # near-fire marks (mask unchanged)
+products:                        # as in anim_ts_park_2024.yaml
+  tempo_smoke: {geo_dir: /data/nlahaye/output/Learnergy/SF_TEMPO_V04/UQ/geo,                 manifest: /data/nlahaye/output/Learnergy/SF_TEMPO_V04/UQ/geo/geo_products_manifest.json,                 model: hist_gradient_boosting, product: smoke, sensor: tempo}
+  tempo_fire:  {geo_dir: /data/nlahaye/output/Learnergy/SF_TEMPO_V04/UQ_FIRE/geo,            manifest: /data/nlahaye/output/Learnergy/SF_TEMPO_V04/UQ_FIRE/geo/geo_products_manifest.json,            model: hist_gradient_boosting, product: fire, sensor: tempo}
+  fused_smoke: {geo_dir: /data/nlahaye/output/Learnergy/FUSION/UQ_SMOKE_RECAL_5MIN/fine, model: fused, product: smoke, sensor: fused}   # 5-min fusion output_dir/<grid>
+  goes_fire:   {geo_dir: /data/nlahaye/output/Learnergy/GOES_TEMPO_UPDATED/UQ_FIRE_TS2026/geo, manifest: /data/nlahaye/output/Learnergy/GOES_TEMPO_UPDATED/UQ_FIRE_TS2026/geo/geo_products_manifest.json, model: hist_gradient_boosting, product: fire, sensor: goes}
+  fused_fire:  {geo_dir: /data/nlahaye/output/Learnergy/FUSION/UQ_FIRE_TS/fine,        model: fused, product: fire,  sensor: fused}
+
+ncols: 4                         # row 1: TEMPO + GOES context and smoke / fire products; row 2: TEMPO UV + NO2
+panels:
+  - {title: TEMPO RGB, obs: tempo_rgb, overlays: []}
+  - {title: TEMPO smoke + fire, obs: tempo_rgb, overlays: [tempo_smoke, tempo_fire]}
+  - {title: GOES ABI + fused smoke + GOES fire, obs: goes, overlays: [fused_smoke, goes_fire]}
+  - {title: Fused smoke + fire (GOES grid), obs: goes, overlays: [fused_smoke, fused_fire]}
+  - {title: TEMPO UV RGB, obs: tempo_uv_rgb, overlays: []}
+  - {title: "NO2, standard cloud mask (ECF)", obs: tempo_rgb, overlays: [no2_cloud, no2_fire]}
+  - {title: "NO2, smoke-aware cloud mask", obs: tempo_rgb, overlays: [no2_smoke, no2_fire]}
+  - {title: NO2 recovered under smoke only, obs: tempo_rgb, overlays: [no2_added, no2_fire]}
+
+style:
+  smoke: {cmap: cool, alpha_max: 0.65, p_min: 0.15, p_max: 0.9, contour: true}
+  no2:   {cmap: viridis, vmin: 1.0e+15, vmax: 2.0e+16, scale: log, alpha_max: 0.85, contour: true, contour_color: "#ffffff"}
+  no2_plain: {base: no2, contour: false, outline_label: null}
+  no2_recovered: {base: no2, only_mask: true, contour: true}            # same colour scale: shares the NO2 colourbar
+  no2_fire:  {base: no2, outline_only: true, contour: true, contour_color: "#ff8c00", contour_width: 0.9, outline_label: "orange outline = within 10 km of SIT-FUSE fire"}
+  fire:  {cmap: autumn_r, alpha_max: 0.9, scale: log, p_min: 0.002, p_max: 0.3, alpha_gamma: 0.7, points: true, point_size: 3}
+rgb_enhance: {method: hist, strength: 0.5, sharpen: 0.5, sample_frames: 12}
+rgb_interpolation: antialiased
+fps: 4
+dpi: 120
+formats: [mp4, gif]
+keep_frames: false
+basemap: {enabled: true}
