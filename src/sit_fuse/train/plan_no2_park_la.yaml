@@ -1,0 +1,37 @@
+# TEMPO NO2 smoke-aware cloud-mask animations for the evaluation-period fires (Park Fire 2024, LA fires 2025), built
+# from outputs that already exist (SF_TEMPO_V04 smoke / fire, UQ_FIRE_TS2026 GOES fire, FUSION/UQ_SMOKE_RECAL_5MIN and
+# FUSION/UQ_FIRE_TS fusions, TEMPO / GOES RGB tifs). The only new inputs are the TEMPO L3 NO2 scans (pull skips any
+# scan already in no2.dir). Own state_dir, so it can run beside the GOES fire plan:
+#   cd SIT_FUSE/src/sit_fuse/train
+#   python -m sit_fuse.local_launcher list plan_no2_park_la.yaml
+#   python -m sit_fuse.local_launcher run  plan_no2_park_la.yaml [--dry-run] [--only 'anim*']
+# Jobs: NO2 pull -> mask (both cases, -n 8) -> coverage figures; per-case dry run (frame tables) -> render.
+launcher:
+  state_dir: /data/nlahaye/output/Learnergy/launch_no2_park_la
+  gpus: 0
+  cpus: 16
+vars:
+  py: python
+  train: /home/nlahaye/SIT_FUSE/src/sit_fuse/train
+jobs:
+  - name: no2_pull
+    cmd: "cd {train} && {py} no2_smoke_cloud_mask.py -c no2_smoke_mask.park_la.yaml --stage pull"
+    cpus: 4
+  - name: no2_mask
+    cmd: "cd {train} && {py} no2_smoke_cloud_mask.py -c no2_smoke_mask.park_la.yaml --stage mask -n 8"
+    after: [no2_pull]
+    cpus: 8
+  - name: no2_compare
+    cmd: "cd {train} && {py} no2_smoke_cloud_mask.py -c no2_smoke_mask.park_la.yaml --stage compare"
+    after: [no2_mask]
+    cpus: 2
+  - name: anim_dry
+    cmd: "cd {train} && {py} make_overlay_animations.py -c configs/animations/anim_ts_no2_{case}.yaml --dry-run"
+    cases: [{case: park_2024}, {case: la_2025}]
+    after: [{name: no2_mask, "on": []}]
+    cpus: 1
+  - name: anim
+    cmd: "cd {train} && {py} make_overlay_animations.py -c configs/animations/anim_ts_no2_{case}.yaml --workers 8"
+    cases: [{case: park_2024}, {case: la_2025}]
+    after: [anim_dry]
+    cpus: 8
