@@ -67,6 +67,36 @@ sensors:
       fire: {uq_config: goes18/g18_uq_config_fire.yaml}
     tiled_overrides: {}
     arm_overrides: {}
+    # Training scenes: every GOES-18 CONUS scene on the train days, not only the matchup scenes. All three sources
+    # are thinned together to one scene per 30 min (matchup scene first, then base, then glob).
+    train_sources: [base, matchups, glob]
+    train_every_minutes: 30
+    file_time: {regex: "_s(\\d{13})", format: "%Y%j%H%M%S"}
+    train_glob:
+      glob: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data/OR_ABI-L1b-RadC-M*C01_G18_s*.tif
+      regex: "^OR_ABI-L1b-RadC-M\\dC01_G18_s\\d{14}_e\\d{14}_c\\d{14}\\.tif$"
+    # Data pull before training (job data_pull, then refresh_train re-lists train_glob for the retrained arms; GOES
+    # enc_train waits for it). Days = train_window minus held days. A day whose archive already has a band-1 GeoTIFF
+    # in >= complete_fraction of its 30-min bins gets no job; the puller then skips every scene that has a GeoTIFF
+    # and reads only the template-grid window of each band file from S3 (pull_goes_abi_l1b.py).
+    data_pull:
+      enabled: true
+      puller: goes
+      days: [train]                         # [train, window] to also fill evaluation-window days
+      archive_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data          # GeoTIFFs (checked first, written here)
+      clip_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/clip_nc              # clipped per-band NetCDFs (temporary)
+      template: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/preprocess/colocate_and_resample/fuse_goes_tempo_3.yaml  # CHECK
+      satellite: goes18
+      product: L1b-RadC
+      bands: "1-16"
+      every_minutes: 30
+      complete_fraction: 0.95               # 46 of 48 bins present = complete (allows outage gaps)
+      buffer_deg: 0.5                       # clip margin beyond the template bounds (resample_radius is 5 km)
+      method: auto                          # ranged (s3fs + h5py: Rad window chunks only) | download (full file)
+      workers: 8                            # parallel clip processes per day
+      cpus: 10                              # per job (resample_n_procs of the template = 10)
+      max_concurrent: 3                     # days pulled in parallel
+      delete_nc: true
   tempo:
     # Latest TEMPO DBN config (scene-split derived). Its data.delete_chans (278 channels -> 1778 used) is inherited by
     # every retrained arm and checked at plan time; dbn_prod uses this YAML for head export / embeddings / FLOPs, so
@@ -85,6 +115,16 @@ sensors:
       glob: /data/nlahaye/remoteSensing/RAD_L1_V04/TEMPO_RAD_L1_V04_*.tif
       regex: "^TEMPO_RAD_L1_V04_\\d{8}T\\d{6}Z_S\\d{3}G\\d{2}\\.tif$"
     arm_overrides: {}
+    # TEMPO L1 is already on disk: no pull jobs. If enabled, only train days without any base GeoTIFF get a job,
+    # and pull_tempo_rad_l1.py skips any granule with a GeoTIFF (no search for days that have one, no login).
+    data_pull:
+      enabled: false
+      puller: tempo
+      days: [train]
+      archive_dir: /data/nlahaye/remoteSensing/RAD_L1_V04
+      threads: 4
+      cpus: 10
+      max_concurrent: 2
 
 # Arm order = training order within a sensor (train.max_concurrent chains per sensor).
 # kinds: production (no training / export) | retrain (model_overrides on the sensor model YAML) | external

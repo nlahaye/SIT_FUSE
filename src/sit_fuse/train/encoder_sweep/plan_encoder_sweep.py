@@ -48,8 +48,10 @@ import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -271,7 +273,7 @@ class Sweep:
         """Encoder training scenes of sensor s: train_window days, minus held days, from train.sources."""
         S, T = self.sensors[s], self.reg.get("train") or {}
         fd = S["file_date"]
-        srcs = list(T.get("sources") or ["base", "matchups"])
+        srcs = list(S.get("train_sources") or T.get("sources") or ["base", "matchups"])
         rows, seen = [], set()
 
         def add(f, src):
@@ -285,12 +287,14 @@ class Sweep:
         if "base" in srcs:
             for f in base["data"].get("files_train") or []:
                 add(f, "base")
+        mkeys = set()                                     # matchup scenes (also when listed in base)
         if "matchups" in srcs:
             for (s2, _), (_, doc, _, _) in win.items():
                 if s2 == s:
                     for r in doc.get("matchups", []):
                         e = r.get("sit_fuse_input")
                         if e is not None:
+                            mkeys.add(os.path.basename(str(_first(e))))
                             add(e, "matchups")
         G = S.get("train_glob") or {}
         if "glob" in srcs and G.get("glob"):
@@ -299,6 +303,7 @@ class Sweep:
             for f in sorted(_glob.glob(G["glob"])):
                 if rx is None or rx.search(os.path.basename(f)):
                     add(f, "glob")
+        rows = self.thin_train(s, rows, mkeys)
         cap = T.get("max_scenes_per_day")
         if cap:
             df = pd.DataFrame(rows)
@@ -309,6 +314,97 @@ class Sweep:
                     keep |= set(g.key.iloc[::max(1, -(-len(g) // int(cap)))][:int(cap)])
                 rows = [r for r in rows if r["key"] in keep]
         return rows
+
+    def thin_train(self, s, rows, mkeys=()):
+        """One training scene per train_every_minutes bin (default sensors.<s>.every_minutes) across all sources,
+        preferring matchups, then base, then glob, then the earliest scene. Scene time from sensors.<s>.file_time
+        (fallback train_glob.time); scenes without a parseable time are kept. Sensors without a cadence are
+        unchanged."""
+        S = self.sensors[s]
+        ev = S.get("train_every_minutes", S.get("every_minutes"))
+        tm = S.get("file_time") or (S.get("train_glob") or {}).get("time") or {}
+        if not ev or not tm.get("regex") or not rows:
+            return rows
+        rank = {"matchups": 0, "base": 1, "glob": 2}
+        keyed = []
+        for i, r in enumerate(rows):
+            m = re.search(tm["regex"], r["key"])
+            t = datetime.strptime(m.group(1), tm.get("format", "%Y%j%H%M%S")) if m else None
+            b = (t.date(), (t.hour * 60 + t.minute) // int(ev)) if t else ("_", i)
+            keyed.append((b, 0 if r["key"] in mkeys else rank.get(r["source"], 3), t or datetime.min, i))
+        best = {}
+        for b, rk, t, i in keyed:
+            if b not in best or (rk, t) < best[b][:2]:
+                best[b] = (rk, t, i)
+        keep = {v[2] for v in best.values()}
+        out = [r for i, r in enumerate(rows) if i in keep]
+        n0 = pd.Series([r["source"] for r in rows]).value_counts().to_dict()
+        n1 = pd.Series([r["source"] for r in out]).value_counts().to_dict()
+        self.report.append(f"  {s}: training scenes thinned to one per {int(ev)} min: {len(rows)} -> {len(out)} "
+                           f"(before {n0}, after {n1})")
+        return out
+
+    # ------------------------------------------------------------------ data pull (before encoder training)
+    def pull_spec(self, s):
+        D = dict(self.sensors[s].get("data_pull") or {})
+        return D if D.get("enabled") else None
+
+    def pull_days(self, s, held):
+        """Days to make sure are on disk for sensor s: data_pull.days of [train] (train_window minus held days) and /
+        or [window] (evaluation window)."""
+        D = self.pull_spec(s) or {}
+        days = set()
+        for k in D.get("days") or ["train"]:
+            if k == "train":
+                days |= {d for d in self.train_dates if d not in held}
+            elif k == "window":
+                days |= self.dates
+            else:
+                days.add(str(k))
+        return sorted(days)
+
+    def day_on_disk(self, s, day):
+        """(n present, n needed): GeoTIFFs of sensor s already in data_pull.archive_dir for one UTC day. GOES: distinct
+        cadence bins with a band-1 GeoTIFF vs complete_fraction of the bins of the day; TEMPO: base GeoTIFFs vs 1."""
+        import glob as _glob
+        D = self.pull_spec(s)
+        t = datetime.strptime(day, "%Y-%m-%d")
+        if D.get("puller", "goes") == "goes":
+            b0 = int(re.split(r"[-,]", str(D.get("bands", "1-16")))[0])
+            sat = "G" + re.sub(r"\D", "", str(D.get("satellite", "goes18")))[-2:]
+            pat = f"{D['archive_dir']}/OR_ABI-{D.get('product', 'L1b-RadC')}-M*C{b0:02d}_{sat}_s{t:%Y%j}*.tif"
+            ev = int(D.get("every_minutes", 30)) or 5
+            bins = set()
+            for f in _glob.glob(pat):
+                m = re.search(r"_s(\d{13})", os.path.basename(f))
+                if m and os.path.getsize(f) > 0:
+                    u = datetime.strptime(m.group(1), "%Y%j%H%M%S")
+                    bins.add((u.hour * 60 + u.minute) // ev)
+            return len(bins), int(np.ceil(float(D.get("complete_fraction", 0.95)) * 1440 / ev))
+        rx = re.compile(r"^TEMPO_RAD_L1_V\d+_\d{8}T\d{6}Z_S\d{3}G\d{2}\.tif$")
+        n = sum(1 for f in _glob.glob(f"{D['archive_dir']}/TEMPO_RAD_L1_*_{t:%Y%m%d}T*.tif")
+                if rx.match(os.path.basename(f)) and os.path.getsize(f) > 0)
+        return n, int(D.get("min_files", 1))
+
+    def pull_cmd(self, s, day):
+        D = self.pull_spec(s)
+        t0 = datetime.strptime(day, "%Y-%m-%d")
+        t1 = (t0 + timedelta(days=1)).strftime("%Y-%m-%d")
+        o = lambda k, v: f"--{k} {q(str(v))}" if v not in (None, "", False) else ""      # noqa: E731
+        if D.get("puller", "goes") == "goes":
+            args = [o("archive-dir", D["archive_dir"]), o("clip-dir", D["clip_dir"]), o("template", D["template"]),
+                    o("satellite", D.get("satellite", "goes18")), o("product", D.get("product", "L1b-RadC")),
+                    o("bands", D.get("bands", "1-16")), o("every-minutes", D.get("every_minutes", 30)),
+                    o("buffer-deg", D.get("buffer_deg", 0.5)), o("method", D.get("method", "auto")),
+                    o("workers", D.get("workers", 8)), "--convert", "--delete-nc" if D.get("delete_nc", True) else "",
+                    "--allow-failures"]
+            mod = "sit_fuse.preprocessing.data_pull.pull_goes_abi_l1b"
+        else:
+            args = [o("out-dir", D["archive_dir"]), "--tif-dirs", q(str(D["archive_dir"])), "--skip-days-with-tifs",
+                    o("template", D.get("template")), o("threads", D.get("threads", 4)), "--convert",
+                    "--delete-nc" if D.get("delete_nc", True) else ""]
+            mod = "sit_fuse.preprocessing.data_pull.pull_tempo_rad_l1"
+        return f"{q(self.py)} -m {mod} --start {day} --end {t1} " + " ".join(a for a in args if a)
 
     def arm_model(self, arm, s, held_dates, win=None):
         S, A = self.sensors[s], self.arms[arm]
@@ -435,10 +531,34 @@ class Sweep:
                 win[(s, p)] = self.window_matchups(s, p)
 
         enc_train, enc_smoke, enc_heads, check = [], [], [], []
+        pulls, refresh, ready, pcpus = [], [], {}, 1
         chains = {}
         for s, S in self.sensors.items():
             held = self.held_dates(s, win)
             self.report.append(f"  {s}: days kept out of encoder training ({len(held)}): {', '.join(sorted(held))}")
+            D = self.pull_spec(s)
+            if D:
+                # existing GeoTIFFs are checked here first: complete days get no job (the pullers check again per scene)
+                todo, slots_p = [], int(D.get("max_concurrent", 3))
+                for day in self.pull_days(s, held):
+                    have, need = self.day_on_disk(s, day)
+                    if have < need:
+                        todo.append((day, have, need))
+                self.report.append(f"  {s}: data_pull ({D.get('puller', 'goes')}): {len(self.pull_days(s, held))} day(s) "
+                                   f"checked in {D['archive_dir']}, {len(todo)} to pull: "
+                                   + (", ".join(f"{d} ({h}/{n})" for d, h, n in todo) or "none"))
+                mine = []
+                for i, (day, _, _) in enumerate(todo):     # data_pull.max_concurrent chains per sensor
+                    prev = mine[i - slots_p]["prov0"] if i >= slots_p else ""
+                    mine.append({"sensor": s, "day": day, "run": f"{cd}{self.pull_cmd(s, day)}", "need0": prev,
+                                  "prov0": self.tok("pull", s, day), "prov1": self.tok("data", s)})
+                    pcpus = max(pcpus, int(D.get("cpus", 10)))
+                pulls += mine
+                if todo and any(self.kind(a) == "retrain" for a in self.arms):
+                    refresh.append({"sensor": s, "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep refresh-train "
+                                    f"{q(str(self.path))} --sensor {s}",
+                                    "need0": self.tok("data", s), "prov0": self.tok("data_ready", s)})
+                    ready[s] = self.tok("data_ready", s)
             slots = int((R.get("train") or {}).get("max_concurrent", {}).get(s, 8))
             for arm in self.arms:
                 kind = self.kind(arm)
@@ -485,7 +605,7 @@ class Sweep:
                                       "run": f"mkdir -p {q(str(self.weights_root / arm / s))} && {cd}{meter} "
                                              f"--arm {arm}_{s} --stage train --tag {s} --gpus $LAUNCHER_GPUS -- "
                                              f"bash -c {q(cd + steps)}",
-                                      "need0": prev, "prov0": self.tok("train", arm, s)})
+                                      "need0": prev, "need1": ready.get(s, ""), "prov0": self.tok("train", arm, s)})
                     chains[(s, i % slots)] = self.tok("train", arm, s)
                     after_tok = self.tok("train", arm, s)
                 else:
@@ -515,6 +635,8 @@ class Sweep:
                                    f"{-(-len(entries) // n)} export shards -> {hd}")
 
         res = R.get("resources") or {}
+        jobs += [self.job("data_pull", pulls, cpus=pcpus, gpu=0, priority=5),
+                 self.job("refresh_train", refresh, cpus=1, gpu=0, priority=5)]
         jobs += [self.job("enc_train", enc_train, cpus=int((R.get("train") or {}).get("cpus", 5)), gpu=1, priority=3),
                  self.job("enc_smoke", enc_smoke, cpus=int(E.get("cpus", 6)), gpu=1, priority=3),
                  self.job("enc_heads", enc_heads, cpus=int(E.get("cpus", 6)), gpu=1, priority=2),
@@ -850,6 +972,24 @@ def cmd_export_shard(a):
         raise SystemExit(rc)
 
 
+def cmd_refresh_train(a):
+    """After the data_pull jobs: rewrite model.yaml / train_files.csv of the sensor's retrained arms so that
+    train_glob picks up the new GeoTIFFs. Arms whose weights directory already has files (training started or done)
+    are left as they are, so model.yaml always describes the trained encoder."""
+    sw = Sweep(a.registry)
+    win = {(s, p): sw.window_matchups(s, p) for s in [a.sensor] for p in sw.sensors[s]["products"]}
+    held = sw.held_dates(a.sensor, win)
+    for arm in sw.arms:
+        if sw.kind(arm) != "retrain":
+            continue
+        wd = sw.weights_root / arm / a.sensor
+        if wd.is_dir() and any(wd.iterdir()):
+            sw.report.append(f"  {arm}/{a.sensor}: {wd} is not empty; model.yaml kept")
+            continue
+        sw.arm_model(arm, a.sensor, held, win)
+    print("\n".join(sw.report))
+
+
 def cmd_rt_config(a):
     sw = Sweep(a.registry)
     bundles = {}
@@ -883,6 +1023,9 @@ def main(argv=None):
     e.add_argument("--train-dir", required=True)
     e.add_argument("--py", default="python")
     e.add_argument("--force", action="store_true")
+    f = sub.add_parser("refresh-train")
+    f.add_argument("registry")
+    f.add_argument("--sensor", required=True)
     r = sub.add_parser("rt-config")
     r.add_argument("registry")
     r.add_argument("--out", required=True)
@@ -890,7 +1033,8 @@ def main(argv=None):
     if a.cmd == "plan":
         cmd_plan(a, extra)
     else:
-        {"check": cmd_check, "export-shard": cmd_export_shard, "rt-config": cmd_rt_config}[a.cmd](a)
+        {"check": cmd_check, "export-shard": cmd_export_shard, "rt-config": cmd_rt_config,
+         "refresh-train": cmd_refresh_train}[a.cmd](a)
 
 
 if __name__ == "__main__":
