@@ -41,6 +41,16 @@ import os
 
 import joblib
 
+def _per_layer(v, n, name):
+    """Per-layer DBN setting: a scalar (or a 1-element list) is repeated for all n layers."""
+    v = list(v) if isinstance(v, (list, tuple)) else [v]
+    if len(v) == 1:
+        v = v * n
+    if len(v) < n:
+        raise ValueError(f"{name}: {len(v)} values for {n} DBN layers; give one value or one per layer")
+    return tuple(v[:n])
+
+
 def pretrain_DBN(yml_conf, dataset, conv = False):
 
     dataset.setup()
@@ -86,12 +96,22 @@ def pretrain_DBN(yml_conf, dataset, conv = False):
 
     devices = yml_conf["encoder"]["training"]["devices"]
     precision = yml_conf["encoder"]["training"]["precision"]
-    epochs = yml_conf["encoder"]["training"]["epochs"]
     gradient_clip_val = yml_conf["encoder"]["training"]["gradient_clip_val"]
+
+    # epochs, learning_rate, ... may be scalars or one value per layer
+    n_layers = len(dbn.models)
+    epochs = _per_layer(yml_conf["encoder"]["training"]["epochs"], n_layers, "encoder.training.epochs")
+    learning_rate = _per_layer(learning_rate, n_layers, "encoder.training.learning_rate")
+    momentum = _per_layer(momentum, n_layers, "encoder.training.momentum")
+    decay = _per_layer(decay, n_layers, "encoder.training.weight_decay")
+    nesterov_accel = _per_layer(nesterov_accel, n_layers, "encoder.training.nesterov_accel")
+    normalize_learnergy = _per_layer(normalize_learnergy, n_layers, "dbn.normalize_learnergy")
+    batch_normalize = _per_layer(batch_normalize, n_layers, "dbn.batch_normalize")
+    print(f"DBN pretraining: {n_layers} layers, epochs per layer {list(epochs)}", flush=True)
 
     for i, model in enumerate(dbn.models):
 
-        max_epochs = epochs[i]
+        max_epochs = int(epochs[i])
 
         current_rbm = model
         previous_layers = None
