@@ -396,22 +396,10 @@ class Heir_DC(pl.LightningModule):
                 )  # Resize to match labels size
 
             elif self.encoder_type == "ijepa":
-                x = self.encoder(x)
-                for i in range(len(x)):
-                    if perturb:
-                        x[i] = x[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (x[i].shape))).type(x[i].dtype).to(x[i].device)
-                    x[i] = self.pretrained_model.segmentor.upsamples[i](x[i])
-
-                x = torch.cat(x, dim=1)
-                x = self.pretrained_model.segmentor.fusion(x)
-
-                x = F.interpolate(
-                    x,
-                    size=(tile_size, tile_size), #ize=(45, 45),
-                    mode="bilinear",
-                    align_corners=False,
-                )  # Resize to match labels size
+                # resize-then-fuse (equivalent to fuse-then-resize, less memory); noise on the device
+                from sit_fuse.models.deep_cluster.cdbn_dc import fuse_features
+                x = fuse_features(self.pretrained_model.segmentor, self.encoder(x), (tile_size, tile_size),
+                                  perturb=perturb)
 
             elif self.encoder_type == "mae":
                 x = self.encoder(x)     

@@ -33,7 +33,7 @@ from sit_fuse.utils import read_yaml
 from sit_fuse.compute_resources import apply_compute_limits, num_local_processes, get_strategy, training_checkpoint, accelerator_uses_gpu
  
 from segmentation.models.deeplabv3_plus_xception import DeepLab
-from segmentation.models.gcn import GCN
+from sit_fuse.models.encoders.gcn_fixed import GCN, load_gcn_state  # corrected ResnetGCN layer4
 from segmentation.models.unet import UNetEncoder, UNetDecoder
 
 import joblib
@@ -578,7 +578,7 @@ def dc_BYOL(yml_conf, dataset):
     model_2 = None
     if model_type == "GCN":
         model_2 = GCN(num_classes, in_chans, pretrained = False, use_deconv=True, use_resnet_gcn=True)
-        model_2.load_state_dict(torch.load(ckpt_path, map_location="cpu"))
+        load_gcn_state(model_2, ckpt_path)  # byol.ckpt holds the backbone only
     elif model_type == "DeepLab":
         model_2 = DeepLab(num_classes, in_chans, backbone='resnet', pretrained=True, checkpoint_path=encoder_dir)
         model_2.load_state_dict(torch.load(ckpt_path, map_location="cpu"))

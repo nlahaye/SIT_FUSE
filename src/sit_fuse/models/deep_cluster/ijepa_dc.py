@@ -10,6 +10,7 @@ from sit_fuse.models.encoders.ijepa_pl import IJEPA_PL
 from sit_fuse.losses.iid import IID_loss, IID_loss_chunked
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes, OutputProjection, JEPA_Seg
 from sit_fuse.models.deep_cluster.ijepa_segmentor import JEPASegmentor
+from sit_fuse.models.deep_cluster.cdbn_dc import fuse_features
 
 from torchmetrics.clustering import MutualInfoScore
 
@@ -68,42 +69,12 @@ class IJEPA_DC(pl.LightningModule):
         y = batch
         tile_size = y.shape
 
-        y = self.segmentor.encoder(y)
-
-        y2 = []
-        for i in range(len(y)):
-
-
-            y2.append(y[i].clone())
-            y2[i] = y2[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (y[i].shape))).type(y[i].dtype).to(y[i].device)
-
-            y[i] = self.segmentor.upsamples[i](y[i])
-            y2[i] = self.segmentor.upsamples[i](y2[i])
-
-
-
-        y = torch.cat(y, dim=1)
-        y2 = torch.cat(y2, dim=1)
-
-
-        y = self.segmentor.fusion(y)
-        y2 = self.segmentor.fusion(y2)
-
-
-        y = F.interpolate(
-            y,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y2 = F.interpolate(
-            y2,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
+        # resize-then-fuse (equivalent to fuse-then-resize, less memory); noise drawn on the device
+        feats = self.segmentor.encoder(y)
+        hw = (tile_size[-2], tile_size[-1])
+        y2 = fuse_features(self.segmentor, feats, hw, perturb=True)
+        y = fuse_features(self.segmentor, feats, hw)
+        del feats
 
 
 
@@ -128,41 +99,12 @@ class IJEPA_DC(pl.LightningModule):
 
         tile_size = y.shape
     
-        y = self.segmentor.encoder(y)
-
-
-        y2 = []
-        for i in range(len(y)):
-
-
-            y2.append(y[i].clone())
-            y2[i] = y2[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (y[i].shape))).type(y[i].dtype).to(y[i].device)
-
-            y[i] = self.segmentor.upsamples[i](y[i])
-            y2[i] = self.segmentor.upsamples[i](y2[i])
-
-
-
-        y = torch.cat(y, dim=1)
-        y2 = torch.cat(y2, dim=1)
-
-        y = self.segmentor.fusion(y)
-        y2 = self.segmentor.fusion(y2)
-
-        y = F.interpolate(
-            y,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y2 = F.interpolate(
-            y2,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
+        # resize-then-fuse (equivalent to fuse-then-resize, less memory); noise drawn on the device
+        feats = self.segmentor.encoder(y)
+        hw = (tile_size[-2], tile_size[-1])
+        y2 = fuse_features(self.segmentor, feats, hw, perturb=True)
+        y = fuse_features(self.segmentor, feats, hw)
+        del feats
 
         y = F.softmax(self.segmentor.seg_head(y), dim=1)
         y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)

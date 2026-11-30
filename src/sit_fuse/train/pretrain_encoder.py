@@ -29,7 +29,7 @@ from sit_fuse.datasets.sf_dataset_module import SFDataModule
 from sit_fuse.utils import read_yaml
 from sit_fuse.compute_resources import apply_compute_limits, num_local_processes, get_strategy, training_checkpoint, accelerator_uses_gpu
 
-from segmentation.models.gcn import GCN
+from sit_fuse.models.encoders.gcn_fixed import GCN  # corrected ResnetGCN layer4
 from segmentation.models.deeplabv3_plus_xception import DeepLab
 from segmentation.models.unet import UNetEncoder 
 
