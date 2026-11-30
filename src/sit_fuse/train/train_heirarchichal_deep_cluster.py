@@ -16,7 +16,7 @@ from pytorch_lightning.loggers import WandbLogger
 
 from learnergy.models.deep import DBN, ConvDBN
 
-from segmentation.models.gcn import GCN
+from sit_fuse.models.encoders.gcn_fixed import GCN  # corrected ResnetGCN layer4
 from segmentation.models.deeplabv3_plus_xception import DeepLab
 from sit_fuse.models.encoders.cnn_encoder import DeepConvEncoder
 

@@ -77,7 +77,10 @@ class JEPASegmentEncoder(nn.Module):
         B, C, H, W = cube.shape
 
        
-        x = self.vit_encoder.init_norm(cube)
+        # IJEPA.model.IJEPA_base (upstream I-JEPA) has no init_norm: its forward goes straight to patch_embed,
+        # so use it only if the encoder defines one (forks with an input normalization)
+        init_norm = getattr(self.vit_encoder, "init_norm", None)
+        x = init_norm(cube) if init_norm is not None else cube
         #get the patch embeddings
         x = self.vit_encoder.patch_embed(x)
         b, n, e = x.shape

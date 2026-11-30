@@ -19,7 +19,7 @@ import pickle
 import sys
 from learnergy.models.deep import DBN, ConvDBN
 
-from segmentation.models.gcn import GCN
+from sit_fuse.models.encoders.gcn_fixed import GCN, load_gcn_state  # corrected ResnetGCN layer4
 from segmentation.models.deeplabv3_plus_xception import DeepLab
 from segmentation.models.unet import UNetEncoder, UNetDecoder
 
@@ -532,7 +532,7 @@ def get_model(yml_conf, n_visible):
         model_type = cutout_ratio_range = yml_conf["byol"]["model_type"]
         if model_type == "GCN":
             encoder = GCN(num_classes, in_chans, pretrained = False, use_deconv=True, use_resnet_gcn=True)
-            encoder.load_state_dict(torch.load(encoder_ckpt_path, map_location="cpu"))
+            load_gcn_state(encoder, encoder_ckpt_path)  # byol.ckpt holds the backbone only
         elif model_type == "DeepLab":
             encoder = DeepLab(num_classes, in_chans, backbone='resnet', pretrained=True, checkpoint_path=encoder_dir)
             encoder.load_state_dict(torch.load(encoder_ckpt_path, map_location="cpu")) 

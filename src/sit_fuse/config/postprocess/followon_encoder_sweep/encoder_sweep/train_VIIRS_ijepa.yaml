@@ -52,3 +52,7 @@ overrides:
               epochs: 20
           cluster:
             feature_maps: [0, 1, 2]
+            # memory: with embed_dim 512 / patch 1, the first FPN map is 2048 ch at 64x64 per 16x16 tile (~17 GB per
+            # branch at the default 1000 tiles); 64 tiles = 16,384 pixels per step
+            training: {batch_size: 64}
+            heir: {training: {batch_size: 64}}
