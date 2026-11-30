@@ -7,7 +7,7 @@ import torch
 import math
 
 from sit_fuse.models.encoders.dbn_pl import DBN_PL
-from sit_fuse.losses.iid import IID_loss
+from sit_fuse.losses.iid import IID_loss, IID_loss_chunked
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes, OutputProjection, JEPA_Seg
 from sit_fuse.models.deep_cluster.cdbn_segmentor import CDBNSegmentor
 
@@ -98,13 +98,8 @@ class CDBN_DC(pl.LightningModule):
         y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
         y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2)
 
-        loss = 0
-        for i in range(0, y.shape[0], 100):
-            i2 = i + 100
-            if i2 > y.shape[0]:
-                i2 = y.shape[0]
-            loss = loss + self.criterion(y[i:i2],y2[i:i2], lamb=1.0)[0] #calculate loss
-        loss = loss / int(math.ceil(y.shape[0] / 100))
+        # mean IID loss over 100-pixel chunks, chunk intermediates recomputed in backward (memory)
+        loss = IID_loss_chunked(y, y2, chunk=100, lamb=1.0)
         self.log('train_loss', loss, sync_dist=True)
         return loss
 
@@ -122,13 +117,8 @@ class CDBN_DC(pl.LightningModule):
         y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
         y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2)
 
-        loss = 0
-        for i in range(0, y.shape[0], 100):
-            i2 = i + 100
-            if i2 > y.shape[0]:
-                i2 = y.shape[0]
-            loss = loss + self.criterion(y[i:i2],y2[i:i2], lamb=1.0)[0] #calculate loss
-        loss = loss / int(math.ceil(y.shape[0] / 100))
+        # mean IID loss over 100-pixel chunks, chunk intermediates recomputed in backward (memory)
+        loss = IID_loss_chunked(y, y2, chunk=100, lamb=1.0)
         self.log('val_loss', loss, sync_dist=True)
         return loss
 
