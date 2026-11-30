@@ -31,12 +31,16 @@ this does not swamp LA. SIT-FUSE sampling divides each scene's weight by its `sa
 training file has a season label (2024JJA, 2025DJF, 2026JJA). Each event therefore gets roughly equal sampling
 mass.
 
-- Sources (`train.sources`):
+- Sources (`train.sources`, or `sensors.<s>.train_sources` per sensor; GOES uses `[base, matchups, glob]`):
   - `base`: `files_train` from the model YAML.
   - `matchups`: the `sit_fuse_input` of the smoke and fire matchup records, i.e. the granules over the fires,
     including the offshore LA plume.
   - `glob`: optional; every L1 scene on the train days (`sensors.<s>.train_glob`; the TEMPO regex drops the
     .RGB and .UV_RGB files).
+
+  With `sensors.<s>.train_every_minutes` (default `every_minutes`) and `file_time`, all sources together keep one
+  scene per cadence bin, preferring matchups, then base, then glob. GOES is thinned to 30 min, so 5-min base,
+  matchup or archive days count as 30-min days; `plan` prints the counts before and after. TEMPO is not thinned.
 
   The latest TEMPO config has no Park scenes after 24 Jul and no LA scenes after 7 Jan, so `matchups` is the
   source that adds the window days.
@@ -56,6 +60,43 @@ mass.
   `plan` prints the per-day counts.
 - `dbn_prod` is not retrained. Its model YAML must point at the production encoder that produced the matchup head
   outputs.
+
+## Data pull
+
+`sensors.<s>.data_pull` adds GeoTIFF pulls ahead of training. GOES is enabled; TEMPO is disabled because the
+L1 data is already on disk.
+
+- Days: `days: [train]` means the train-window days minus the held days. Add `window` to also fill the
+  evaluation-window days.
+- Existing data is checked first, at three levels:
+  - Plan time: a day whose `archive_dir` already has band-1 GeoTIFFs in at least `complete_fraction` of its
+    30-min bins gets no job. `plan` prints each checked day with its present/needed count.
+  - In the GOES puller: before any S3 listing, a range that is already covered is skipped. After listing, every
+    scene with a GeoTIFF (same satellite, product and start time) is dropped, and band files already clipped are
+    not read again.
+  - In the TEMPO puller: a granule with a base GeoTIFF in `--out-dir` or `--tif-dirs` is never downloaded,
+    regardless of flags. `--skip-days-with-tifs` skips the search for days that have GeoTIFFs, and Earthdata
+    login happens only when something has to be downloaded.
+- GOES pulling and clipping (`preprocessing/data_pull/pull_goes_abi_l1b.py`):
+  - Reads one 30-min CONUS scene per bin from the NOAA public bucket.
+  - The clip window covers the template `lon_bounds`/`lat_bounds` plus `buffer_deg`. It is computed once on the
+    2 km grid and cached in `clip_dir/_windows.json`; the 0.5 and 1 km bands use exact multiples of it.
+  - `method: ranged` (s3fs + h5py) reads only the `Rad` chunks inside the window. `download` fetches the full
+    file and clips it locally.
+  - Clipped files keep `Rad` (packed values and attributes), `x`/`y` and `goes_imager_projection`, so
+    `read_goes_netcdf`/`read_goes_netcdf_geo` give the same values as for the full files.
+  - `colocate_and_resample.py` then writes the GeoTIFFs into `archive_dir` with the archive file names, and the
+    clipped NetCDFs are removed.
+  - Clips run in `workers` processes, because HDF5/netCDF4 are not thread-safe. `--allow-failures` keeps a
+    partial day from blocking training, and a rerun retries the failed files.
+- Jobs: `data_pull` runs one job per (sensor, day), in `max_concurrent` chains. `refresh_train` waits for all of a
+  sensor's pulls, then re-lists `train_glob` and rewrites `model.yaml`/`train_files.csv` for the retrained arms
+  that have not started training (non-empty weights directory = kept). That sensor's `enc_train` waits for
+  `refresh_train`; the other sensor trains immediately. If no day needs pulling, neither job is planned.
+- One day by hand:
+  `python -m sit_fuse.preprocessing.data_pull.pull_goes_abi_l1b --start 2025-01-09 --end 2025-01-10
+  --archive-dir .../GOES_TEMPO/new_data --clip-dir .../GOES_TEMPO/clip_nc --template .../fuse_goes_tempo_3.yaml
+  --convert --delete-nc` (add `--dry-run` to list what would be pulled).
 
 ## Arms
 
@@ -84,6 +125,7 @@ summaries) run again because their commands now include the new arm.
 ## Job graph
 
 ```
+data_pull -> refresh_train -> (GOES) enc_train
 enc_train -> enc_smoke (one-scene-per-split export check) -> enc_heads (export-shard) -> check -> UQ features/train/infer/evaluate (plan_uq_jobs)
           -> layers -> layers_merge -> phys_sample -> phys_stratify / phys_composites / phys_conditional -> phys_summary
           -> embed -> pair -> rep_taxonomy
@@ -174,11 +216,12 @@ plan/, launch/            launcher plan and state
 ## Before the first run
 
 - Check the lines marked `CHECK` in the registry: recalibrated GOES smoke config name, NO2 L3 directory, HMS
-  raster directory, and the water polygon file. If the water file is missing, that layer is disabled.
+  raster directory, the water polygon file, and the GOES `data_pull.template` path (`fuse_goes_tempo_3.yaml`). If the water file is missing, that layer is disabled.
 - Prerequisites:
   - HAB follow-on code (`sit_fuse/pipelines/habs/followon/embed_views.py`, `encoder_cost.py`) and
     `sit_fuse/train/export_head_outputs.py`.
   - Rep_Taxonomy `intercompare/paired_views.py` and `resources/run_ledger.py`.
   - `tabulate` and `calflops`.
+  - For GOES ranged reads: `s3fs` and `h5py`. Without them the puller falls back to full-file downloads.
 - Storage: the retrained arms write full head-output rasters for the window scenes of both sensors. Size this
   from one production arm before running everything.

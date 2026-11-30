@@ -26,8 +26,10 @@ EARTHDATA_PASSWORD (or EARTHDATA_TOKEN), else an interactive prompt (--persist w
 Downloads use HTTPS with an Earthdata-authenticated session (timeouts, retries, per-file progress); --access s3
 uses direct S3 and is only valid on AWS us-west-2. earthaccess.download() is not used: when earthaccess detects
 us-west-2 it silently switches to S3, and its HTTPS path has no timeouts or progress output.
-Granules already on disk (same name, non-zero size) are not downloaded again; with --convert, granules whose
-GeoTIFF already exists (next to the .nc, as in the archive) are not converted again. Without --bbox the search uses
+Existing GeoTIFFs are checked first: a granule whose base GeoTIFF (same stem, non-zero size) is in --out-dir or any
+--tif-dirs is never downloaded or converted, whatever the flags; with --skip-days-with-tifs, UTC days that already
+have GeoTIFFs are not searched; Earthdata login happens only when something has to be downloaded. Granules already
+on disk as .nc (same name, non-zero size) are not downloaded again. Without --bbox the search uses
 the template's lon_bounds / lat_bounds (granules that do not touch the GeoTIFF grid are skipped).
 Granule names: TEMPO_RAD_L1_V04_<YYYYMMDDTHHMMSSZ>_S<scan>G<granule>.nc; one E-W scan is split into ~9 granules,
 so a bbox keeps only the granules over the region (e.g. the western G07-G09 for the Pacific Northwest).
@@ -340,6 +342,11 @@ def main(argv=None):
     ap.add_argument("--rgb-procs", type=int, default=8, help="parallel RGB processes")
     ap.add_argument("--overwrite-rgb", action="store_true", help="rebuild RGBs that already exist")
     ap.add_argument("--delete-nc", action="store_true", help="remove a .nc after its GeoTIFF was written")
+    ap.add_argument("--tif-dirs", nargs="+", type=Path, default=None,
+                    help="directories checked for existing GeoTIFFs before anything is pulled (default: --out-dir); a "
+                         "granule with a GeoTIFF in any of them is never downloaded")
+    ap.add_argument("--skip-days-with-tifs", action="store_true",
+                    help="UTC days that already have any base GeoTIFF are not searched at all (no CMR request)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -364,6 +371,29 @@ def main(argv=None):
             {"start": start.isoformat(), "end": end.isoformat(), "products": products,
              "geotiffs": [str(t) for t in tifs], "built": done, "errors": failed}, indent=1))
         return
+    # existing GeoTIFFs are checked before any search / login / download
+    tif_dirs = a.tif_dirs or [a.out_dir]
+    have = {}
+    for d in tif_dirs:
+        for t in local_tifs(Path(d), start, end, scans):
+            if t.stat().st_size > 0:
+                have.setdefault(t.stem, t)
+    LOG.info("%d GeoTIFF(s) already in %s for [%s, %s)", len(have), ", ".join(map(str, tif_dirs)),
+             start.isoformat(), end.isoformat())
+    ranges = [(start, end)]
+    if a.skip_days_with_tifs:
+        done_days = {TIF_RE.search(t.name).group(2)[:8] for t in have.values()}
+        ranges, t0 = [], start
+        while t0 < end:
+            t1 = min(end, dt.datetime.combine(t0.date() + dt.timedelta(days=1), dt.time(), tzinfo=t0.tzinfo))
+            if f"{t0:%Y%m%d}" not in done_days:
+                ranges.append((t0, t1))
+            t0 = t1
+        LOG.info("--skip-days-with-tifs: %d UTC day(s) already have GeoTIFFs; %d to search", len(done_days),
+                 len(ranges))
+        if not ranges:
+            return
+
     tpl = read_template(a.template) if (a.convert or not a.bbox) and Path(a.template).exists() else None
     if a.convert and tpl is None:
         sys.exit(f"--convert: template {a.template} not found (set --template)")
@@ -372,7 +402,7 @@ def main(argv=None):
         LOG.warning("no --bbox and template %s not found: searching all granules (full TEMPO field of regard)",
                     a.template)
 
-    found = search(a.short_name, a.version, start, end, bbox, scans)
+    found = [f for r0, r1 in ranges for f in search(a.short_name, a.version, r0, r1, bbox, scans)]
     days = {}
     for t, name, _ in found:
         days.setdefault(t.date().isoformat(), []).append(name)
@@ -388,15 +418,20 @@ def main(argv=None):
     if not found:
         return
 
-    import earthaccess
-    auth = earthaccess.login(persist=a.persist)
-    if not getattr(auth, "authenticated", False):
-        sys.exit("Earthdata login failed (set up ~/.netrc or EARTHDATA_USERNAME / EARTHDATA_PASSWORD)")
-    a.out_dir.mkdir(parents=True, exist_ok=True)
+    def has_tif(name):
+        return Path(name).stem in have
+
     todo = [g for _, name, g in found
-            if not ((a.out_dir / name).exists() and (a.out_dir / name).stat().st_size > 0)
-            and not ((a.convert or products) and (a.out_dir / name).with_suffix(".tif").exists())]
-    LOG.info("downloading %d granule(s) (%d already present) to %s", len(todo), len(found) - len(todo), a.out_dir)
+            if not has_tif(name) and not ((a.out_dir / name).exists() and (a.out_dir / name).stat().st_size > 0)]
+    LOG.info("downloading %d granule(s) (%d with a GeoTIFF, %d .nc already present) to %s", len(todo),
+             sum(has_tif(n) for _, n, _ in found), len(found) - len(todo) - sum(has_tif(n) for _, n, _ in found),
+             a.out_dir)
+    if todo:                                              # no Earthdata login when nothing has to be downloaded
+        import earthaccess
+        auth = earthaccess.login(persist=a.persist)
+        if not getattr(auth, "authenticated", False):
+            sys.exit("Earthdata login failed (set up ~/.netrc or EARTHDATA_USERNAME / EARTHDATA_PASSWORD)")
+    a.out_dir.mkdir(parents=True, exist_ok=True)
     # leftovers of an interrupted run: our .part files and earthaccess.download() temp files (partial_XXXXXXXX)
     stale = list(a.out_dir.glob("TEMPO_RAD_L1_*.nc.part")) + \
         [p for p in a.out_dir.glob("partial_*") if p.is_file() and re.fullmatch(r"partial_[A-Za-z0-9_]{8}", p.name)]
@@ -406,8 +441,7 @@ def main(argv=None):
         p.unlink(missing_ok=True)
     failed = download_all(todo, a.out_dir, a.access, a.threads, tuple(a.timeout), a.retries) if todo else []
     ncs = [a.out_dir / name for _, name, _ in found if (a.out_dir / name).exists()]
-    missing = [name for _, name, _ in found if not (a.out_dir / name).exists()
-               and not ((a.convert or products) and (a.out_dir / name).with_suffix(".tif").exists())]
+    missing = [name for _, name, _ in found if not (a.out_dir / name).exists() and not has_tif(name)]
     if missing:
         LOG.warning("%d granule(s) missing after download (rerun to retry): %s", len(missing), missing[:5])
 
@@ -415,7 +449,7 @@ def main(argv=None):
               "bbox": bbox, "granules": [n for _, n, _ in found], "missing": missing,
               "download_errors": failed}
     if a.convert:
-        new = [p for p in ncs if not p.with_suffix(".tif").exists()]
+        new = [p for p in ncs if not p.with_suffix(".tif").exists() and not has_tif(p.name)]
         report["convert_config"] = None
         if new:
             cpath = write_convert_config(tpl, new, a.out_dir / f"tempo_clip_v04_{tag}.yaml")
