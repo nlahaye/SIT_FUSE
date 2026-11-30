@@ -447,6 +447,13 @@ def run_pretraining(yml_conf):
     from sit_fuse.train.seeding import apply_seed
     apply_seed(yml_conf, "encoder")
 
+    # Resume: a completed pretraining writes <encoder_dir>/.pretrain_done; it is skipped on rerun unless
+    # encoder.overwrite_model is true. Checkpoints alone are not used (DBN / Lightning write them per layer / epoch).
+    done = _pretrain_done_path(yml_conf)
+    if os.path.exists(done) and not yml_conf["encoder"].get("overwrite_model", False):
+        print(f"run_pretraining: {done} exists, encoder pretraining skipped (encoder.overwrite_model: true to redo)")
+        return
+
     num_loader_workers = int(yml_conf["data"]["num_loader_workers"])
     val_percent = float(yml_conf["data"]["val_percent"])
     batch_size = yml_conf["encoder"]["training"]["batch_size"]    
@@ -468,6 +475,18 @@ def run_pretraining(yml_conf):
         elif yml_conf["encoder_type"] == "pca":
             pretrain_PCA(yml_conf, dataset)
         #TODO Pixel CL?
+
+    os.makedirs(os.path.dirname(done), exist_ok=True)
+    with open(done, "w") as f:
+        f.write(f"{yml_conf.get('encoder_type', 'none')}\n")
+
+
+def _pretrain_done_path(yml_conf):
+    """<output.out_dir>[/<logger.log_out_dir> with wandb]/encoder/.pretrain_done (the encoder checkpoint dir)."""
+    save_dir = yml_conf["output"]["out_dir"]
+    if yml_conf.get("logger", {}).get("use_wandb"):
+        save_dir = os.path.join(save_dir, yml_conf["logger"]["log_out_dir"])
+    return os.path.join(save_dir, "encoder", ".pretrain_done")
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
