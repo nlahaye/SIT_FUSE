@@ -17,6 +17,27 @@ import sys
 import numpy as np
 
 
+def fuse_features(segmentor, feats, hw, perturb=False):
+    """
+    FPN features -> fused embedding at the tile size hw.
+
+    Same result as fusion(cat(upsample(f))) followed by a bilinear resize to hw (the previous order): the
+    fusion is a 1x1 conv and the resize a per-channel weighted average (weights sum to 1), so they commute.
+    Resizing each feature first keeps the fusion_dim-channel map at the tile size instead of 4x the tile
+    size (16x less memory for 16x16 tiles). perturb adds N(0, 0.01) noise on the device (was float64 on the
+    host, copied to the GPU).
+    """
+    out = []
+    for i, f in enumerate(feats):
+        if perturb:
+            f = f + 0.01 * torch.randn_like(f)
+        f = segmentor.upsamples[i](f)
+        if tuple(f.shape[-2:]) != tuple(hw):
+            f = F.interpolate(f, size=tuple(hw), mode="bilinear", align_corners=False)
+        out.append(f)
+    return segmentor.fusion(torch.cat(out, dim=1))
+
+
 class CDBN_DC(pl.LightningModule):
     #take pretrained model path, number of classes, learning rate, weight decay, and drop path as input
     def __init__(self, pretrained_model, num_classes, lr=1e-3, weight_decay=0, drop_path=0.1, number_heads=1, fusion_dim=900):
@@ -59,136 +80,20 @@ class CDBN_DC(pl.LightningModule):
         self.rng = np.random.default_rng(None)
  
     def forward(self, x):
-        tile_size = x.shape
-        x = self.segmentor(x)
-        x = F.interpolate(
-            x,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-        x = F.softmax(x)
-        return x
+        hw = (x.shape[-2], x.shape[-1])
+        x = fuse_features(self.segmentor, self.segmentor.encoder(x), hw)
+        return F.softmax(self.segmentor.seg_head(x), dim=1)
     
     def training_step(self, batch, batch_idx):
         y = batch
-
-        tile_size = y.shape
-        y = self.segmentor.encoder(y)
-
-        y2 = []
-        for i in range(len(y)):
-
-
-            y2.append(y[i].clone())
-            y2[i] = y2[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (y[i].shape))).type(y[i].dtype).to(y[i].device)
-
-            print("INITIAL SIZES", y[i].shape, y2[i].shape, i)
-            y[i] = self.segmentor.upsamples[i](y[i])
-            y2[i] = self.segmentor.upsamples[i](y2[i])
-
-            print("UPSAMPLE SIZES", y[i].shape, y2[i].shape, i)
-
-
-        y = torch.cat(y, dim=1)
-        y2 = torch.cat(y2, dim=1)
-
-        print(y2.shape)
-
-        y = self.segmentor.fusion(y)
-        y2 = self.segmentor.fusion(y2)
-
-        print(y2.shape)
-
-        y = F.interpolate(
-            y,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y2 = F.interpolate(
-            y2,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-
-        print(y2.shape)
+        hw = (y.shape[-2], y.shape[-1])
+        feats = self.segmentor.encoder(y)
+        y2 = fuse_features(self.segmentor, feats, hw, perturb=True)
+        y = fuse_features(self.segmentor, feats, hw)
+        del feats
 
         y = F.softmax(self.segmentor.seg_head(y), dim=1)
         y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
-
-        print(y2.shape)
-
-        print(torch.unique(torch.argmax(y, dim=1)), "Y labels")
-        print(torch.unique(torch.argmax(y2, dim=1)), "Y2 labels")
-
-        y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
-        y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2) 
-
-
-        print(y2.shape)
-
-        loss = 0
-        for i in range(0, y.shape[0], 100):
-            i2 = i + 100
-            if i2 > y.shape[0]:
-                i2 = y.shape[0]
-            loss = loss + self.criterion(y[i:i2],y2[i:i2], lamb=1.0)[0] #calculate loss
-        loss = loss / int(math.ceil(y.shape[0] / 100))
-        self.log('train_loss', loss, sync_dist=True)
-        return loss
-
-
-    def validation_step(self, batch, batch_idx):
-        y = batch
-
-        tile_size = y.shape    
-        y = self.segmentor.encoder(y)
-
-        y2 = []
-        for i in range(len(y)):
-
-
-            y2.append(y[i].clone())
-            y2[i] = y2[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (y[i].shape))).type(y[i].dtype).to(y[i].device)
-
-            print("INITIAL SIZES", y[i].shape, y2[i].shape, i)
-            y[i] = self.segmentor.upsamples[i](y[i])
-            y2[i] = self.segmentor.upsamples[i](y2[i])
-
-            print("UPSAMPLE SIZES", y[i].shape, y2[i].shape, i)
-
-
-        y = torch.cat(y, dim=1)
-        y2 = torch.cat(y2, dim=1)
-
-        y = self.segmentor.fusion(y)
-        y2 = self.segmentor.fusion(y2)
-
-        y = F.interpolate(
-            y,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y2 = F.interpolate(
-            y2,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y = F.softmax(self.segmentor.seg_head(y), dim=1)
-        y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
-
-        print(torch.unique(torch.argmax(y, dim=1)), "Y labels")
-        print(torch.unique(torch.argmax(y2, dim=1)), "Y2 labels")
 
         y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
         y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2)
@@ -201,8 +106,30 @@ class CDBN_DC(pl.LightningModule):
             loss = loss + self.criterion(y[i:i2],y2[i:i2], lamb=1.0)[0] #calculate loss
         loss = loss / int(math.ceil(y.shape[0] / 100))
         self.log('train_loss', loss, sync_dist=True)
+        return loss
 
+    def validation_step(self, batch, batch_idx):
+        y = batch
+        hw = (y.shape[-2], y.shape[-1])
+        feats = self.segmentor.encoder(y)
+        y2 = fuse_features(self.segmentor, feats, hw, perturb=True)
+        y = fuse_features(self.segmentor, feats, hw)
+        del feats
 
+        y = F.softmax(self.segmentor.seg_head(y), dim=1)
+        y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
+
+        y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
+        y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2)
+
+        loss = 0
+        for i in range(0, y.shape[0], 100):
+            i2 = i + 100
+            if i2 > y.shape[0]:
+                i2 = y.shape[0]
+            loss = loss + self.criterion(y[i:i2],y2[i:i2], lamb=1.0)[0] #calculate loss
+        loss = loss / int(math.ceil(y.shape[0] / 100))
+        self.log('val_loss', loss, sync_dist=True)
         return loss
 
     def predict_step(self, batch, batch_idx, dataloader_idx):
