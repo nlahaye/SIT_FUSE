@@ -10,6 +10,13 @@ uids. "content" (default) pairs on (source, method, Location_Code, date, value, 
 of that tuple; "uid" pairs on sample_uid. Pairwise overlaps are written to the json; an empty
 intersection is reported per variant instead of failing in the bootstrap.
 
+Weights (--weights): "baseline" (default) scores every variant with the baseline's sample weights on the
+paired rows, so variants are weighted identically; "own" keeps each variant's weights.
+Climatology (--climatology): adds variant clim_loyo, a leave-one-year-out label distribution from the
+paired baseline rows: for a row in year Y, the weighted ref_label histogram of the other years at the same
+Location_Code and season (>= --clim-min samples), else the same season, else all other years; one
+pseudo-sample spread over the bins.
+
 Scores (sample weights from the 'weight' column when present)
   rps                  ranked probability score
   rpss_vs_baseline     1 - RPS_variant / RPS_baseline
@@ -147,6 +154,37 @@ def _arrays(df):
     return P, y, w
 
 
+def climatology_frame(base: pd.DataFrame, min_n: int = 10) -> pd.DataFrame:
+    """Leave-one-year-out site x season climatology on the paired baseline rows (see module doc)."""
+    pc = prob_cols(base)
+    K = len(pc)
+    y = base["ref_label"].to_numpy().astype(int)
+    w = base["weight"].to_numpy(float) if "weight" in base else np.ones(len(base))
+    yr = pd.to_datetime(base["date"]).dt.year.to_numpy()
+    season = base["season"].astype(str).to_numpy() if "season" in base else np.full(len(base), "all")
+    site = base["Location_Code"].astype(str).to_numpy() if "Location_Code" in base else np.full(len(base), "all")
+    P = np.zeros((len(base), K))
+
+    def hist(m):
+        return np.bincount(y[m], weights=w[m], minlength=K)[:K], int(m.sum())
+
+    for Y in np.unique(yr):
+        rows, other = yr == Y, yr != Y
+        h_all, _ = hist(other)
+        for s_ in np.unique(season[rows]):
+            os_ = other & (season == s_)
+            h_s, n_s = hist(os_)
+            for l_ in np.unique(site[rows & (season == s_)]):
+                ix = rows & (season == s_) & (site == l_)
+                h_l, n_l = hist(os_ & (site == l_))
+                h, n = (h_l, n_l) if n_l >= min_n else ((h_s, n_s) if n_s >= min_n else (h_all, int(other.sum())))
+                p = h / h.sum() if h.sum() > 0 else np.full(K, 1.0 / K)
+                P[ix] = (n * p + 1.0 / K) / (n + 1)          # one pseudo-sample spread over the bins
+    out = base.copy()
+    out[pc] = P
+    return out
+
+
 def paired_block(frames: dict[str, pd.DataFrame], base: str, n_boot: int, seed: int) -> list[dict]:
     arr = {n: _arrays(d) for n, d in frames.items()}
     groups = frames[base]["split_group"].astype(str).to_numpy() if "split_group" in frames[base] else \
@@ -201,7 +239,8 @@ def matchup_summary(uq_dir: str, token: str) -> pd.DataFrame | None:
 
 
 def compare(variants: dict[str, str], baseline: str, token: str, out: str, n_boot: int = 500, seed: int = 0,
-            pool: bool = False, by_site: bool = False, pair_on: str = "content") -> pd.DataFrame:
+            pool: bool = False, by_site: bool = False, pair_on: str = "content", weights: str = "baseline",
+            climatology: bool = False, clim_min: int = 10) -> pd.DataFrame:
     if baseline not in variants:
         raise ValueError(f"baseline {baseline!r} not among variants {list(variants)}")
     raw = {n: load_predictions(d, token, pair_on) for n, d in variants.items()}
@@ -217,9 +256,15 @@ def compare(variants: dict[str, str], baseline: str, token: str, out: str, n_boo
         raw = {n: pool_sensors(d) for n, d in raw.items()}
     al = align(raw, ("pair_key", "sensor"))
     base = al[baseline]
+    if weights == "baseline" and "weight" in base:
+        for n in al:
+            al[n]["weight"] = base["weight"].to_numpy()
+    if climatology and len(base):
+        al["clim_loyo"] = climatology_frame(base, clim_min)
     os.makedirs(out, exist_ok=True)
     tag = token + ("_pooled" if pool else "")
-    meta = {"variants": variants, "baseline": baseline, "pair_on": pair_on, "counts": counts,
+    meta = {"variants": variants, "baseline": baseline, "pair_on": pair_on, "weights": weights,
+            "climatology": bool(climatology), "counts": counts,
             "overlap": overlap, "n_paired": int(len(base))}
     if len(base) == 0:
         with open(Path(out) / f"variant_compare_{tag}.json", "w") as f:
@@ -265,13 +310,17 @@ def main(argv=None):
     p.add_argument("--pool-sensors", action="store_true")
     p.add_argument("--by-site", action="store_true")
     p.add_argument("--pair-on", choices=["content", "uid"], default="content")
+    p.add_argument("--weights", choices=["baseline", "own"], default="baseline")
+    p.add_argument("--climatology", action="store_true", help="add clim_loyo (leave-one-year-out site x season)")
+    p.add_argument("--clim-min", type=int, default=10)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     v = dict(x.split("=", 1) for x in a.variant)
     failed = []
     for t in a.token:
         try:
-            compare(v, a.baseline, t, a.out, a.n_boot, pool=a.pool_sensors, by_site=a.by_site, pair_on=a.pair_on)
+            compare(v, a.baseline, t, a.out, a.n_boot, pool=a.pool_sensors, by_site=a.by_site, pair_on=a.pair_on,
+                    weights=a.weights, climatology=a.climatology, clim_min=a.clim_min)
         except FileNotFoundError as e:
             LOG.warning("%s skipped: %s", t, e)
         except RuntimeError as e:
