@@ -514,8 +514,7 @@ class SFDataset(torch.utils.data.Dataset):
 
 		if scale and not pre_scaled:
 			ss.transform_in_chunks(self.scaler, data, n_chan, chunk)
-		if data is None:
-			return 
+
 		if data.dtype != np.float32:
 			data = data.astype(np.float32)
 		self.data_full = data
@@ -1026,6 +1025,12 @@ def data_prep_outside(yml_fpath):
 	run_data_prep(yml_conf)        
  
 def run_data_prep(yml_conf):
+	# Tiled encoders (data.tile: true) need (N, C, H, W) tiles, not the per-pixel neighbourhood sample
+	# written below; get_train_dataset_sf loads whichever train_data.npy is in out_dir.
+	if yml_conf["data"].get("tile", False):
+		from sit_fuse.datasets.sf_dataset_conv import run_data_prep_conv
+		return run_data_prep_conv(yml_conf)
+
 	#Get config values 
 	data_train = yml_conf["data"]["files_train"]
 

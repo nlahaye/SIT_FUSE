@@ -1,8 +1,21 @@
 """Paired comparison of HAB UQ variants on shared test samples.
 
 Reads <uq.out_dir>/evaluation/hab_uq_test_predictions_<token>.csv of every variant, pairs rows on
-(sample_uid, sensor) (or sample_uid only with --pool-sensors: per-sample mean probabilities), and
+(pair_key, sensor) (or pair_key only with --pool-sensors: per-sample mean probabilities), and
 scores each variant and its difference from the baseline with a block bootstrap over split_group.
+
+Pairing (--pair-on): sample_uid hashes the row position after the in-situ date/window filter, so runs
+with different date windows (production 2023-2026 vs a pilot window) give the same sample different
+uids. "content" (default) pairs on (source, method, Location_Code, date, value, k), k the occurrence
+of that tuple; "uid" pairs on sample_uid. Pairwise overlaps are written to the json; an empty
+intersection is reported per variant instead of failing in the bootstrap.
+
+Weights (--weights): "baseline" (default) scores every variant with the baseline's sample weights on the
+paired rows, so variants are weighted identically; "own" keeps each variant's weights.
+Climatology (--climatology): adds variant clim_loyo, a leave-one-year-out label distribution from the
+paired baseline rows: for a row in year Y, the weighted ref_label histogram of the other years at the same
+Location_Code and season (>= --clim-min samples), else the same season, else all other years; one
+pseudo-sample spread over the bins.
 
 Scores (sample weights from the 'weight' column when present)
   rps                  ranked probability score
@@ -33,13 +46,38 @@ import pandas as pd
 LOG = logging.getLogger(__name__)
 
 
-def load_predictions(uq_dir: str, token: str) -> pd.DataFrame:
+CONTENT_KEY = ("source", "method", "Location_Code", "date", "value")
+
+
+def add_pair_key(df: pd.DataFrame, how: str = "content") -> pd.DataFrame:
+    """pair_key: sample_uid ('uid') or a window-independent content key ('content')."""
+    if how == "uid" or df.empty:
+        df["pair_key"] = df["sample_uid"]
+        return df
+    cols = [c for c in CONTENT_KEY if c in df.columns]
+    if "Location_Code" not in cols or "date" not in cols:
+        raise ValueError(f"content pairing needs Location_Code and date; have {list(df.columns)}")
+    k = pd.DataFrame({c: df[c] for c in cols})
+    k["date"] = pd.to_datetime(k["date"]).dt.strftime("%Y-%m-%dT%H:%M:%S")
+    if "value" in k:
+        k["value"] = pd.to_numeric(k["value"], errors="coerce").round(6)
+    k = k.astype(str)
+    base = k.agg("|".join, axis=1)
+    # occurrence index among identical tuples, counted once per sample (rows repeat per sensor)
+    first = df.assign(_b=base).drop_duplicates("sample_uid").sort_values(["_b", "sample_uid"])
+    occ = first.groupby("_b").cumcount().astype(str)
+    uid2key = pd.Series((first["_b"] + "|" + occ).to_numpy(), index=first["sample_uid"].to_numpy())
+    df["pair_key"] = df["sample_uid"].map(uid2key)
+    return df
+
+
+def load_predictions(uq_dir: str, token: str, pair_on: str = "content") -> pd.DataFrame:
     p = Path(uq_dir) / "evaluation" / f"hab_uq_test_predictions_{token}.csv"
     if not p.exists():
         raise FileNotFoundError(p)
     df = pd.read_csv(p)
     df["sample_uid"] = df["sample_uid"].astype(str)
-    return df
+    return add_pair_key(df, pair_on)
 
 
 def prob_cols(df: pd.DataFrame) -> list[str]:
@@ -51,14 +89,14 @@ def prob_cols(df: pd.DataFrame) -> list[str]:
 
 def pool_sensors(df: pd.DataFrame) -> pd.DataFrame:
     pc = prob_cols(df)
-    meta = df.groupby("sample_uid").first().drop(columns=pc)
-    P = df.groupby("sample_uid")[pc].mean()
+    meta = df.groupby("pair_key").first().drop(columns=pc)
+    P = df.groupby("pair_key")[pc].mean()
     out = meta.join(P).reset_index()
     out["sensor"] = "pooled"
     return out
 
 
-def align(frames: dict[str, pd.DataFrame], keys=("sample_uid", "sensor")) -> dict[str, pd.DataFrame]:
+def align(frames: dict[str, pd.DataFrame], keys=("pair_key", "sensor")) -> dict[str, pd.DataFrame]:
     idx = None
     for df in frames.values():
         k = pd.MultiIndex.from_frame(df[list(keys)].astype(str))
@@ -116,11 +154,44 @@ def _arrays(df):
     return P, y, w
 
 
+def climatology_frame(base: pd.DataFrame, min_n: int = 10) -> pd.DataFrame:
+    """Leave-one-year-out site x season climatology on the paired baseline rows (see module doc)."""
+    pc = prob_cols(base)
+    K = len(pc)
+    y = base["ref_label"].to_numpy().astype(int)
+    w = base["weight"].to_numpy(float) if "weight" in base else np.ones(len(base))
+    yr = pd.to_datetime(base["date"]).dt.year.to_numpy()
+    season = base["season"].astype(str).to_numpy() if "season" in base else np.full(len(base), "all")
+    site = base["Location_Code"].astype(str).to_numpy() if "Location_Code" in base else np.full(len(base), "all")
+    P = np.zeros((len(base), K))
+
+    def hist(m):
+        return np.bincount(y[m], weights=w[m], minlength=K)[:K], int(m.sum())
+
+    for Y in np.unique(yr):
+        rows, other = yr == Y, yr != Y
+        h_all, _ = hist(other)
+        for s_ in np.unique(season[rows]):
+            os_ = other & (season == s_)
+            h_s, n_s = hist(os_)
+            for l_ in np.unique(site[rows & (season == s_)]):
+                ix = rows & (season == s_) & (site == l_)
+                h_l, n_l = hist(os_ & (site == l_))
+                h, n = (h_l, n_l) if n_l >= min_n else ((h_s, n_s) if n_s >= min_n else (h_all, int(other.sum())))
+                p = h / h.sum() if h.sum() > 0 else np.full(K, 1.0 / K)
+                P[ix] = (n * p + 1.0 / K) / (n + 1)          # one pseudo-sample spread over the bins
+    out = base.copy()
+    out[pc] = P
+    return out
+
+
 def paired_block(frames: dict[str, pd.DataFrame], base: str, n_boot: int, seed: int) -> list[dict]:
     arr = {n: _arrays(d) for n, d in frames.items()}
     groups = frames[base]["split_group"].astype(str).to_numpy() if "split_group" in frames[base] else \
-        frames[base]["sample_uid"].astype(str).to_numpy()
+        frames[base]["pair_key"].astype(str).to_numpy()
     codes, ug = pd.factorize(groups)
+    if len(ug) == 0:
+        return []
     members = [np.flatnonzero(codes == g) for g in range(len(ug))]
     rng = np.random.default_rng(seed)
     draws = [np.concatenate([members[g] for g in rng.integers(0, len(ug), len(ug))]) for _ in range(n_boot)]
@@ -168,16 +239,39 @@ def matchup_summary(uq_dir: str, token: str) -> pd.DataFrame | None:
 
 
 def compare(variants: dict[str, str], baseline: str, token: str, out: str, n_boot: int = 500, seed: int = 0,
-            pool: bool = False, by_site: bool = False) -> pd.DataFrame:
+            pool: bool = False, by_site: bool = False, pair_on: str = "content", weights: str = "baseline",
+            climatology: bool = False, clim_min: int = 10) -> pd.DataFrame:
     if baseline not in variants:
         raise ValueError(f"baseline {baseline!r} not among variants {list(variants)}")
-    raw = {n: load_predictions(d, token) for n, d in variants.items()}
+    raw = {n: load_predictions(d, token, pair_on) for n, d in variants.items()}
     counts = {n: {"n_rows": len(d), "n_samples": int(d["sample_uid"].nunique()),
-                  "sensors": sorted(d["sensor"].astype(str).unique().tolist())} for n, d in raw.items()}
+                  "sensors": sorted(d["sensor"].astype(str).unique().tolist()),
+                  "date_range": [str(d["date"].min()), str(d["date"].max())] if len(d) else None}
+              for n, d in raw.items()}
+    bk = set(raw[baseline]["pair_key"])
+    overlap = {n: {"shared_with_baseline": len(bk & set(d["pair_key"])),
+                   "shared_uid_with_baseline": len(set(raw[baseline]["sample_uid"]) & set(d["sample_uid"]))}
+               for n, d in raw.items()}
     if pool:
         raw = {n: pool_sensors(d) for n, d in raw.items()}
-    al = align(raw, ("sample_uid", "sensor"))
+    al = align(raw, ("pair_key", "sensor"))
     base = al[baseline]
+    if weights == "baseline" and "weight" in base:
+        for n in al:
+            al[n]["weight"] = base["weight"].to_numpy()
+    if climatology and len(base):
+        al["clim_loyo"] = climatology_frame(base, clim_min)
+    os.makedirs(out, exist_ok=True)
+    tag = token + ("_pooled" if pool else "")
+    meta = {"variants": variants, "baseline": baseline, "pair_on": pair_on, "weights": weights,
+            "climatology": bool(climatology), "counts": counts,
+            "overlap": overlap, "n_paired": int(len(base))}
+    if len(base) == 0:
+        with open(Path(out) / f"variant_compare_{tag}.json", "w") as f:
+            json.dump(meta, f, indent=1)
+        raise RuntimeError(f"{token}: no test samples shared by all variants "
+                           f"({'pooled' if pool else 'per sensor'}); per-variant counts/overlap: "
+                           f"{json.dumps({n: {**counts[n], **overlap[n]} for n in counts})}")
     base["year"] = pd.to_datetime(base["date"]).dt.year.astype(str)
     strata = ["year", "season", "sensor"] + (["Location_Code"] if by_site else [])
     rows = [dict(stratum="overall", level="all", **r) for r in paired_block(al, baseline, n_boot, seed)]
@@ -191,8 +285,6 @@ def compare(variants: dict[str, str], baseline: str, token: str, out: str, n_boo
             rows += [dict(stratum=col, level=str(lev), **r)
                      for r in paired_block(sub, baseline, n_boot if col != "Location_Code" else 0, seed)]
     res = pd.DataFrame(rows)
-    os.makedirs(out, exist_ok=True)
-    tag = token + ("_pooled" if pool else "")
     res.to_csv(Path(out) / f"variant_compare_{tag}.csv", index=False)
     mus = []
     for n, d in variants.items():
@@ -202,8 +294,7 @@ def compare(variants: dict[str, str], baseline: str, token: str, out: str, n_boo
     if mus:
         pd.concat(mus).to_csv(Path(out) / f"variant_matchups_{token}.csv", index=False)
     with open(Path(out) / f"variant_compare_{tag}.json", "w") as f:
-        json.dump({"variants": variants, "baseline": baseline, "counts": counts,
-                   "n_paired": int(len(base))}, f, indent=1)
+        json.dump(meta, f, indent=1)
     LOG.info("%s: %d paired rows; overall rps %s", token, len(base),
              res[res.stratum == "overall"].set_index("variant")["rps"].round(4).to_dict())
     return res
@@ -218,14 +309,25 @@ def main(argv=None):
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--pool-sensors", action="store_true")
     p.add_argument("--by-site", action="store_true")
+    p.add_argument("--pair-on", choices=["content", "uid"], default="content")
+    p.add_argument("--weights", choices=["baseline", "own"], default="baseline")
+    p.add_argument("--climatology", action="store_true", help="add clim_loyo (leave-one-year-out site x season)")
+    p.add_argument("--clim-min", type=int, default=10)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     v = dict(x.split("=", 1) for x in a.variant)
+    failed = []
     for t in a.token:
         try:
-            compare(v, a.baseline, t, a.out, a.n_boot, pool=a.pool_sensors, by_site=a.by_site)
+            compare(v, a.baseline, t, a.out, a.n_boot, pool=a.pool_sensors, by_site=a.by_site, pair_on=a.pair_on,
+                    weights=a.weights, climatology=a.climatology, clim_min=a.clim_min)
         except FileNotFoundError as e:
             LOG.warning("%s skipped: %s", t, e)
+        except RuntimeError as e:
+            LOG.error("%s", e)
+            failed.append(t)
+    if failed:
+        raise SystemExit(f"no shared samples for {failed}")
 
 
 if __name__ == "__main__":

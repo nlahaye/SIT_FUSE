@@ -70,7 +70,7 @@ YAML_TEMPLATE_HAB_TRAIN = {
   "weight_decay" : [0.0001, 0.0001],
   "nesterov_accel" : [True, True],
   "batch_size" : 128,
-  "epochs" : [75, 30],
+  "epochs" : [75, 30],  # one per DBN layer (a single value is repeated); other encoders override
   "accelerator" : "gpu",
   "devices" : 1,
   "gradient_clip_val" : 0.1,
@@ -101,7 +101,8 @@ YAML_TEMPLATE_HAB_TRAIN = {
   "devices" : 1,
   "gradient_clip_val" : 0.1,
   "precision" : "16-mixed",
-  "save_dir" : "wandb_full_model"
+  "save_dir" : "wandb_full_model",
+  "finetune_encoder" : False, # read by dc_PCA / dc_MAE / dc_IJEPA / dc_Clay (frozen encoder, as for the DBN)
  },
 
  "heir" : {

@@ -19,6 +19,7 @@ the training pipeline skips its own geo_zarr step when the file exists.
   python -m sit_fuse.pipelines.habs.followon.pace_l2 grid --start 2024-03-01 --end 2025-12-31 \
       --raw /mnt/data1/PACE_L2_RAW --out /mnt/data1/REFLECTANCES/PACE_OCI_L2G --threads 3 [--delete-raw]
 
+pull --skip-gridded <grid out> skips days already gridded (their raw granules were deleted by --delete-raw).
 pull needs Earthdata credentials for earthaccess (~/.netrc or EARTHDATA_USERNAME/PASSWORD).
 Both steps skip days that are already complete.
 """
@@ -58,6 +59,8 @@ def pull_day(day, a) -> list[str]:
     done = ddir / ".complete"
     if done.exists():
         return sorted(str(p) for p in ddir.glob("*.nc"))
+    if a.skip_gridded and (Path(a.skip_gridded) / out_name(d)).exists():
+        return [str(Path(a.skip_gridded) / out_name(d))]      # gridded earlier (raw already deleted)
     ddir.mkdir(parents=True, exist_ok=True)
     for p in list(ddir.glob("partial_*")) + list(ddir.glob("*.part")):   # leftovers of failed attempts
         if p.is_dir():
@@ -275,6 +278,8 @@ def main(argv=None):
             q.add_argument("--nrt", action="store_true", help="also accept NRT granules")
             q.add_argument("--access", choices=("auto", "direct", "https"), default="auto",
                            help="direct S3 (AWS us-west-2 only), HTTPS, or auto-detect")
+            q.add_argument("--skip-gridded", default=None,
+                           help="gridded output dir: skip days whose 1 km file already exists there")
         else:
             q.add_argument("--out", required=True)
             q.add_argument("--res", type=float, default=0.01)

@@ -49,6 +49,6 @@ overrides:
               weight_decay: [0.0001, 0.0001]
               nesterov_accel: [true, true]
               batch_size: 128
-              epochs: 30
+              epochs: [75, 30]   # one per conv-RBM layer, as the DBN template
               stratify_data: {kmeans: false}
           cluster: {fusion_dim: 900}

@@ -41,6 +41,16 @@ import os
 
 import joblib
 
+def _per_layer(v, n, name):
+    """Per-layer DBN setting: a scalar (or a 1-element list) is repeated for all n layers."""
+    v = list(v) if isinstance(v, (list, tuple)) else [v]
+    if len(v) == 1:
+        v = v * n
+    if len(v) < n:
+        raise ValueError(f"{name}: {len(v)} values for {n} DBN layers; give one value or one per layer")
+    return tuple(v[:n])
+
+
 def pretrain_DBN(yml_conf, dataset, conv = False):
 
     dataset.setup()
@@ -86,12 +96,22 @@ def pretrain_DBN(yml_conf, dataset, conv = False):
 
     devices = yml_conf["encoder"]["training"]["devices"]
     precision = yml_conf["encoder"]["training"]["precision"]
-    epochs = yml_conf["encoder"]["training"]["epochs"]
     gradient_clip_val = yml_conf["encoder"]["training"]["gradient_clip_val"]
+
+    # epochs, learning_rate, ... may be scalars or one value per layer
+    n_layers = len(dbn.models)
+    epochs = _per_layer(yml_conf["encoder"]["training"]["epochs"], n_layers, "encoder.training.epochs")
+    learning_rate = _per_layer(learning_rate, n_layers, "encoder.training.learning_rate")
+    momentum = _per_layer(momentum, n_layers, "encoder.training.momentum")
+    decay = _per_layer(decay, n_layers, "encoder.training.weight_decay")
+    nesterov_accel = _per_layer(nesterov_accel, n_layers, "encoder.training.nesterov_accel")
+    normalize_learnergy = _per_layer(normalize_learnergy, n_layers, "dbn.normalize_learnergy")
+    batch_normalize = _per_layer(batch_normalize, n_layers, "dbn.batch_normalize")
+    print(f"DBN pretraining: {n_layers} layers, epochs per layer {list(epochs)}", flush=True)
 
     for i, model in enumerate(dbn.models):
 
-        max_epochs = epochs[i]
+        max_epochs = int(epochs[i])
 
         current_rbm = model
         previous_layers = None
@@ -447,6 +467,13 @@ def run_pretraining(yml_conf):
     from sit_fuse.train.seeding import apply_seed
     apply_seed(yml_conf, "encoder")
 
+    # Resume: a completed pretraining writes <encoder_dir>/.pretrain_done; it is skipped on rerun unless
+    # encoder.overwrite_model is true. Checkpoints alone are not used (DBN / Lightning write them per layer / epoch).
+    done = _pretrain_done_path(yml_conf)
+    if os.path.exists(done) and not yml_conf["encoder"].get("overwrite_model", False):
+        print(f"run_pretraining: {done} exists, encoder pretraining skipped (encoder.overwrite_model: true to redo)")
+        return
+
     num_loader_workers = int(yml_conf["data"]["num_loader_workers"])
     val_percent = float(yml_conf["data"]["val_percent"])
     batch_size = yml_conf["encoder"]["training"]["batch_size"]    
@@ -468,6 +495,18 @@ def run_pretraining(yml_conf):
         elif yml_conf["encoder_type"] == "pca":
             pretrain_PCA(yml_conf, dataset)
         #TODO Pixel CL?
+
+    os.makedirs(os.path.dirname(done), exist_ok=True)
+    with open(done, "w") as f:
+        f.write(f"{yml_conf.get('encoder_type', 'none')}\n")
+
+
+def _pretrain_done_path(yml_conf):
+    """<output.out_dir>[/<logger.log_out_dir> with wandb]/encoder/.pretrain_done (the encoder checkpoint dir)."""
+    save_dir = yml_conf["output"]["out_dir"]
+    if yml_conf.get("logger", {}).get("use_wandb"):
+        save_dir = os.path.join(save_dir, yml_conf["logger"]["log_out_dir"])
+    return os.path.join(save_dir, "encoder", ".pretrain_done")
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
