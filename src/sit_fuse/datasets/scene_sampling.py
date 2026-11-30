@@ -197,10 +197,12 @@ def extract_windows(scene, rows, cols, p):
     if p == 0:
         return scene[rows, cols, :]
     s = 2 * p + 1
+    if len(rows) == 0:
+        # no valid centres (fully masked scene): empty (0, s*s*C) block, not None
+        return np.empty((0, s * s * scene.shape[2]), dtype=scene.dtype)
     v = view_as_windows(scene, (s, s, scene.shape[2]))
-    if len(rows) > 0:
-        return v[rows, cols, 0].reshape(len(rows), -1)
-    return None
+    return v[rows, cols, 0].reshape(len(rows), -1)
+
 
 def crop_labels(lab, p, out_shape):
     lab = np.asarray(lab)
