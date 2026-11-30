@@ -108,12 +108,25 @@ class SFDatasetConv(SFDataset):
         data_local = []
         strat_local = []
         dat_begin = []
+        n_skipped = 0
         for i in range(0, len(self.filenames)):
-            if (type(self.filenames[i]) == str and os.path.exists(self.filenames[i])) or (
-                    type(self.filenames[i]) is list and os.path.exists(self.filenames[i][1])):
+            # Entries may be reader prefixes (e.g. <dir>/SNPP_VIIRS.20240305.L3m.DAY., completed into band files
+            # by the reader) or lists of them, not existing paths: read them as SFDataset does and skip
+            # entries the reader cannot open.
+            if True:
                 print(self.filenames[i])
                 strat_data = None
-                dat = self.read_func(self.filenames[i], **self.read_func_kwargs).astype(np.float32)
+                try:
+                    dat = self.read_func(self.filenames[i], **self.read_func_kwargs)
+                except (FileNotFoundError, OSError) as e:
+                    print("SKIPPING unreadable entry", self.filenames[i], repr(e))
+                    n_skipped += 1
+                    continue
+                if dat is None:
+                    print("SKIPPING entry with no data", self.filenames[i])
+                    n_skipped += 1
+                    continue
+                dat = np.asarray(dat).astype(np.float32)
                 if self.stratify_data is not None and "kmeans" not in self.stratify_data:
                     strat_data = self.stratify_data["reader"](self.stratify_data["filename"][i], \
                                                               **self.stratify_data["reader_kwargs"])
@@ -163,7 +176,10 @@ class SFDatasetConv(SFDataset):
                     strat_data[np.where(strat_data > 0)] = 1
                     strat_local.append(strat_data)
 
-        del dat
+        if len(data_local) == 0:
+            raise RuntimeError(f"SFDatasetConv: none of the {len(self.filenames)} entries could be read "
+                               f"({n_skipped} skipped), e.g. {self.filenames[:2]}")
+        dat = None
         dim1 = 1
         dim2 = 2
         self.chan_dim = 0
