@@ -17,11 +17,19 @@ their command lists the new arm.
 Arm kinds
   production  production encoder, weights and head outputs (matchup head_outputs kept); no training / export
   retrain     base model YAML (sensor model_yaml) deep-merged with defaults.model_overrides, the arm model_overrides,
-              sensors.<s>.tiled_overrides (tiled arms) and sensors.<s>.arm_overrides.<arm>; files_train /
-              files_test restricted to the window (minus held-out / calibration days); weights in
+              sensors.<s>.tiled_overrides (tiled arms) and sensors.<s>.arm_overrides.<arm>; data.delete_chans /
+              number_channels are kept from the base YAML (plan stops if an override changes them, unless the arm
+              sets allow_channel_change: true); files_train = train_window days (default: window) from
+              train.sources (base files_train, matchup inputs, sensors.<s>.train_glob) minus every day that holds
+              a train.exclude_splits scene (default holdout + calibration) in any product matchup of the sensor
+              (+/- train.buffer_days); files_test restricted to the window; weights in
               <weights_root>/<arm>/<sensor>; trained with pretrain_encoder -> finetune_dc_mlp_head ->
               train_heirarchichal_deep_cluster under the run_ledger meter
   external    an already trained SIT-FUSE model YAML (model_yaml per sensor); head export only
+
+window.events.<e>.products (optional) limits an event to some products (e.g. a fire-only event).
+analysis.embed.products lists the products with Rep_Taxonomy views (smoke keeps the old file names; other products
+get a _<product> suffix on embeddings/, bundles/ and the paired-view keys).
 
 Every arm (production included) gets the same window matchups (same scenes, thinned to sensors.<s>.every_minutes),
 the same UQ protocol (production UQ config, output_dir per arm, models from uq.models) and the same evaluation pixels.
@@ -122,6 +130,26 @@ def file_date(path, spec):
     return pd.to_datetime(m.group(1), format=spec["format"]).strftime("%Y-%m-%d") if m else None
 
 
+_SEASON = {12: "DJF", 1: "DJF", 2: "DJF", 3: "MAM", 4: "MAM", 5: "MAM", 6: "JJA", 7: "JJA", 8: "JJA",
+           9: "SON", 10: "SON", 11: "SON"}
+
+
+def season_group(date):
+    """scene_split year+season stratum label (e.g. 2025DJF), used for data.sampling.groups of added files."""
+    t = pd.Timestamp(date)
+    return f"{t.year}{_SEASON[t.month]}"
+
+
+def _events(spec):
+    """{event: (dates, products or None)} of the enabled events of a window spec."""
+    out = {}
+    for name, ev in ((spec or {}).get("events") or {}).items():
+        if ev.get("enabled", True):
+            ds = {d.strftime("%Y-%m-%d") for d in pd.date_range(ev["start"], ev["end"], freq="D")}
+            out[name] = (ds, set(ev["products"]) if ev.get("products") else None)
+    return out
+
+
 def thin(recs, every):
     """First record per (product, event, every-minute bin), as load_matchups(every_minutes=...)."""
     if not every:
@@ -156,7 +184,13 @@ class Sweep:
         self.py = r.get("python", "python")
         self.rt = r.get("rep_taxonomy")
         self.weights_root = Path(r.get("weights_root") or self.root / "weights")
-        self.dates = self._window()
+        self.events = _events(r.get("window"))
+        if not self.events:
+            raise ValueError("window.events selects no dates")
+        self.dates = set().union(*(d for d, _ in self.events.values()))
+        tw = r.get("train_window") or r.get("window")
+        self.train_events = _events(tw)
+        self.train_dates = set().union(*(d for d, _ in self.train_events.values())) if self.train_events else set()
         self.arms = {k: dict(v or {}) for k, v in (r.get("arms") or {}).items() if (v or {}).get("enabled", True)}
         self.sensors = {k: dict(v) for k, v in (r.get("sensors") or {}).items() if v.get("enabled", True)}
         self.baseline = r.get("baseline_arm", "dbn_prod")
@@ -166,14 +200,11 @@ class Sweep:
     def ab(self, p):
         return str(p if os.path.isabs(str(p)) else (self.train_dir / p).resolve())
 
-    def _window(self):
-        out = set()
-        for name, ev in (self.reg.get("window", {}).get("events") or {}).items():
-            if ev.get("enabled", True):
-                out |= {d.strftime("%Y-%m-%d") for d in pd.date_range(ev["start"], ev["end"], freq="D")}
-        if not out:
-            raise ValueError("window.events selects no dates")
-        return out
+    def product_dates(self, p):
+        return set().union(*(d for d, ps in self.events.values() if ps is None or p in ps))
+
+    def event_of(self, date, events=None):
+        return next((k for k, (d, _) in (events or self.events).items() if date in d), "")
 
     # paths
     def adir(self, arm, s):
@@ -209,7 +240,8 @@ class Sweep:
         src = self.ab(uq["data"]["matchup_file"])
         doc = read(src)
         recs = doc.get("matchups", [])
-        win = [r for r in recs if rec_date(r) in self.dates]
+        pd_ = self.product_dates(p)
+        win = [r for r in recs if rec_date(r) in pd_]
         win = thin(win, sp.get("every_minutes", self.sensors[s].get("every_minutes")))
         counts = pd.Series([str(r.get("classifier_split", "")) for r in win]).value_counts().to_dict()
         self.report.append(f"  {s}/{p}: {len(win)} of {len(recs)} matchup records in the window {counts} ({src})")
@@ -219,7 +251,66 @@ class Sweep:
             raise ValueError(f"{s}/{p}: window has no {miss} scenes; widen window.events or check the pinned splits")
         return uq, doc, win, need
 
-    def arm_model(self, arm, s, held_dates):
+    def held_dates(self, s, win):
+        """Days that must not be in encoder training for sensor s: every day with a train.exclude_splits scene in any
+        product matchup of the sensor (all records, not only the window), widened by train.buffer_days."""
+        T = self.reg.get("train") or {}
+        ex = set(T.get("exclude_splits") or ["holdout", "calibration"])
+        bd = int(T.get("buffer_days", 0))
+        days = set()
+        for (s2, _), (_, doc, _, _) in win.items():
+            if s2 == s:
+                days |= {rec_date(r) for r in doc.get("matchups", []) if r.get("classifier_split") in ex and rec_date(r)}
+        out = set()
+        for d in days:
+            out |= {x.strftime("%Y-%m-%d") for x in pd.date_range(pd.Timestamp(d) - pd.Timedelta(days=bd),
+                                                                  pd.Timestamp(d) + pd.Timedelta(days=bd), freq="D")}
+        return out
+
+    def train_files(self, s, base, win, held):
+        """Encoder training scenes of sensor s: train_window days, minus held days, from train.sources."""
+        S, T = self.sensors[s], self.reg.get("train") or {}
+        fd = S["file_date"]
+        srcs = list(T.get("sources") or ["base", "matchups"])
+        rows, seen = [], set()
+
+        def add(f, src):
+            d = file_date(f, fd)
+            k = os.path.basename(str(_first(f)))
+            if d is None or d not in self.train_dates or d in held or k in seen:
+                return
+            seen.add(k)
+            rows.append({"file": f, "key": k, "date": d, "event": self.event_of(d, self.train_events), "source": src})
+
+        if "base" in srcs:
+            for f in base["data"].get("files_train") or []:
+                add(f, "base")
+        if "matchups" in srcs:
+            for (s2, _), (_, doc, _, _) in win.items():
+                if s2 == s:
+                    for r in doc.get("matchups", []):
+                        e = r.get("sit_fuse_input")
+                        if e is not None:
+                            add(e, "matchups")
+        G = S.get("train_glob") or {}
+        if "glob" in srcs and G.get("glob"):
+            import glob as _glob
+            rx = re.compile(G["regex"]) if G.get("regex") else None
+            for f in sorted(_glob.glob(G["glob"])):
+                if rx is None or rx.search(os.path.basename(f)):
+                    add(f, "glob")
+        cap = T.get("max_scenes_per_day")
+        if cap:
+            df = pd.DataFrame(rows)
+            if len(df):
+                keep = set()
+                for _, g in df.groupby("date"):
+                    g = g.sort_values("key")
+                    keep |= set(g.key.iloc[::max(1, -(-len(g) // int(cap)))][:int(cap)])
+                rows = [r for r in rows if r["key"] in keep]
+        return rows
+
+    def arm_model(self, arm, s, held_dates, win=None):
         S, A = self.sensors[s], self.arms[arm]
         base = read(S["model_yaml"])
         y = merge(base, (self.reg.get("defaults") or {}).get("model_overrides"))
@@ -231,21 +322,50 @@ class Sweep:
             y["data"]["tile_size"], y["data"]["tile_step"] = [ts[0], ts[1], ch], [st[0], st[1], ch]
             y = merge(y, S.get("tiled_overrides"))
         y = merge(y, (S.get("arm_overrides") or {}).get(arm))
+        self.check_channels(arm, s, base, y)
         if "seed" in A:
             y["seed"] = A["seed"]
         fd = S["file_date"]
-        for k in ("files_train", "files_test"):
-            files = base["data"].get(k) or []
-            keep = [f for f in files if file_date(f, fd) in self.dates
-                    and (k == "files_test" or file_date(f, fd) not in held_dates)]
-            y["data"][k] = keep
+        rows = self.train_files(s, base, win or {}, held_dates)
+        y["data"]["files_train"] = [r["file"] for r in rows]
+        y["data"]["files_test"] = [f for f in (base["data"].get("files_test") or []) if file_date(f, fd) in self.dates]
+        if "files_holdout" in base["data"]:
+            y["data"]["files_holdout"] = list(y["data"]["files_test"])
+        if "files_val_scenes" in base["data"]:
+            tr = {r["key"] for r in rows}
+            y["data"]["files_val_scenes"] = [f for f in base["data"].get("files_val_scenes") or []
+                                             if file_date(f, fd) in self.train_dates and file_date(f, fd) not in held_dates
+                                             and os.path.basename(str(_first(f))) not in tr]
+        smp = y["data"].get("sampling")
+        if isinstance(smp, dict) and isinstance(smp.get("groups"), dict):
+            smp["groups"] = {r["key"]: smp["groups"].get(r["key"], season_group(r["date"])) for r in rows}
         if not y["data"]["files_train"]:
-            raise ValueError(f"{arm}/{s}: no files_train in the window outside held-out days")
+            raise ValueError(f"{arm}/{s}: no files_train in the train window outside held-out days")
         wd = self.weights_root / arm / s
         y.setdefault("output", {})["out_dir"] = str(wd) + "/"
-        self.report.append(f"  {arm}/{s}: {y.get('encoder_type')} tiled={tiled} files_train="
+        man = pd.DataFrame(rows).drop(columns=["file"])
+        self.adir(arm, s).mkdir(parents=True, exist_ok=True)
+        man.to_csv(self.adir(arm, s) / "train_files.csv", index=False)
+        by = man.groupby(["event", "date"]).size()
+        ch = int(y["data"].get("number_channels", 0)) - len(y["data"].get("delete_chans") or [])
+        self.report.append(f"  {arm}/{s}: {y.get('encoder_type')} tiled={tiled} channels={ch} "
+                           f"(delete_chans={len(y['data'].get('delete_chans') or [])}) files_train="
                            f"{len(y['data']['files_train'])} files_test={len(y['data']['files_test'])} -> {wd}")
+        self.report.append("      train days: " + ", ".join(f"{d}={n}" for (_, d), n in by.items())
+                           + f" | sources {man.source.value_counts().to_dict()}")
         return write(self.adir(arm, s) / "model.yaml", y)
+
+    def check_channels(self, arm, s, base, y):
+        """data.delete_chans / number_channels / chan_dim must match the sensor base YAML (same input channels for
+        every arm), unless the arm sets allow_channel_change: true."""
+        if self.arms[arm].get("allow_channel_change"):
+            return
+        b, d = base.get("data") or {}, y.get("data") or {}
+        for k in ("delete_chans", "number_channels", "chan_dim"):
+            if (b.get(k) or None) != (d.get(k) or None):
+                raise ValueError(f"{arm}/{s}: data.{k} differs from {self.sensors[s]['model_yaml']} "
+                                 f"({len(b.get(k) or []) if k == 'delete_chans' else b.get(k)} vs "
+                                 f"{len(d.get(k) or []) if k == 'delete_chans' else d.get(k)}); set allow_channel_change: true to keep it")
 
     def arm_uq(self, arm, s, p, uq, matchup):
         out = str(self.pdir(arm, s, p) / "uq")
@@ -317,8 +437,8 @@ class Sweep:
         enc_train, enc_smoke, enc_heads, check = [], [], [], []
         chains = {}
         for s, S in self.sensors.items():
-            held = {rec_date(r) for (s2, _), (_, _, recs, _) in win.items() if s2 == s for r in recs
-                    if r.get("classifier_split") in ("holdout", "calibration")}
+            held = self.held_dates(s, win)
+            self.report.append(f"  {s}: days kept out of encoder training ({len(held)}): {', '.join(sorted(held))}")
             slots = int((R.get("train") or {}).get("max_concurrent", {}).get(s, 8))
             for arm in self.arms:
                 kind = self.kind(arm)
@@ -355,7 +475,7 @@ class Sweep:
                 if kind == "production":
                     continue
                 if kind == "retrain":
-                    my = self.arm_model(arm, s, held)
+                    my = self.arm_model(arm, s, held, win)
                     i = sum(1 for k in enc_train if k["sensor"] == s)
                     prev = chains.get((s, i % slots), "")
                     cpus = int((R.get("train") or {}).get("cpus", 5))
@@ -370,6 +490,7 @@ class Sweep:
                     after_tok = self.tok("train", arm, s)
                 else:
                     after_tok = ""
+                    self.check_channels(arm, s, read(S["model_yaml"]), read(self.model_yaml(arm, s)))
                 # smoke export: one scene per split of the first product, then shards of the full set
                 p0 = next(iter(S["products"]))
                 recs0 = win[(s, p0)][2]
@@ -487,51 +608,59 @@ class Sweep:
         # ---------------------------------------------------------------- representations (Rep_Taxonomy)
         EM = A.get("embed") or {}
         emb, pair, flops, bench = [], [], [], []
-        ep = EM.get("product", "smoke")
-        for s, S in self.sensors.items():
-            p = ep if ep in S["products"] else next(iter(S["products"]))
-            ld = self.layers_dir(s, p)
-            ed = self.root / "embeddings" / s
-            for arm in self.arms:
-                fin = str(self.pdir(arm, s, p) / "matchups.yaml")
-                emb.append({"arm": arm, "sensor": s,
-                            "run": f"{cd}{q(self.py)} -m {MOD}.embed_views export -y {q(self.model_yaml(arm, s))} "
-                                   f"--matchup {q(fin)} --layers {q(str(ld))} --name {arm}_{s} --out {q(str(ed))} "
-                                   f"--splits {' '.join(EM.get('splits', ['holdout']))} "
-                                   f"--max-per-scene {int(EM.get('max_per_scene', 3000))} --every {int(EM.get('every', 1))}",
-                            "need0": self.tok("layers", s, p), "need1": self.tok("check", arm, s, p)})
-                flops.append({"arm": arm, "sensor": s,
-                              "run": f"{cd}{q(self.py)} -m {MOD}.embed_views cost -y {q(self.model_yaml(arm, s))} "
-                                     f"--matchup {q(fin)} --name {arm}_{s} --out {q(str(self.root / 'resources' / 'flops'))}",
-                              "need0": self.tok("check", arm, s, p)})
-                bscenes = [r["sit_fuse_input"] for r in win[(s, p)][2]
-                           if r.get("classifier_split") == "holdout" and r.get("sit_fuse_input")]
-                nb = int((R.get("bench") or {}).get("n_scenes", 6))
-                bscenes = bscenes[::max(1, len(bscenes) // nb)][:nb] if bscenes else []
-                if bscenes and (R.get("bench") or {}).get("enabled", True):
-                    bc = self.export_cfg(arm, s, bscenes, self.root / "bench" / f"{arm}_{s}",
-                                         self.adir(arm, s) / "export_bench.yaml")
-                    bench.append({"arm": arm, "sensor": s,
-                                  "run": f"{cd}{meter} --arm {arm}_{s} --stage bench --tag {s} --gpus $LAUNCHER_GPUS "
-                                         f"--exclusive -- {q(self.py)} -m {MOD}.plan_encoder_sweep export-shard --force "
-                                         f"--cfg {q(bc)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
-                                  "need0": self.tok("check", arm, s, p)})
-            views = " ".join(f"--view {arm}_{s}={q(str(ed))}" for arm in self.arms)
-            pair.append({"sensor": s, "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {views} --layers {q(str(ld))} "
-                                             f"--out {q(str(self.root / 'bundles' / f'bundle_{s}.npz'))} "
-                                             f"--rep-taxonomy {q(self.rt)} --max-rows {int(EM.get('max_rows', 60000))}",
-                         "prov0": self.tok("bundle", s)})
+        eprods = self.embed_products()
         X = EM.get("cross_sensor") or {}
-        if X.get("enabled", True) and len(self.sensors) > 1:
-            a_s, b_s = X.get("sensors", list(self.sensors)[:2])
-            pa = ep if ep in self.sensors[a_s]["products"] else next(iter(self.sensors[a_s]["products"]))
-            va = " ".join(f"--view {arm}_{a_s}={q(str(self.root / 'embeddings' / a_s))}" for arm in self.arms)
-            vb = " ".join(f"--cross {arm}_{b_s}={q(str(self.root / 'embeddings' / b_s))}" for arm in self.arms)
-            pair.append({"sensor": "cross", "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {va} {vb} "
-                         f"--layers {q(str(self.layers_dir(a_s, pa)))} "
-                         f"--out {q(str(self.root / 'bundles' / 'bundle_cross.npz'))} --rep-taxonomy {q(self.rt)} "
-                         f"--max-rows {int(EM.get('max_rows', 60000))} --max-dt-minutes {float(X.get('max_dt_minutes', 10))} "
-                         f"--max-km {float(X.get('max_km', 3.0))}", "prov0": self.tok("bundle", "cross")})
+        for ip, ep in enumerate(eprods):
+            sfx = self.bsuffix(ep)
+            for s, S in self.sensors.items():
+                if ep not in S["products"]:
+                    continue
+                p = ep
+                ld = self.layers_dir(s, p)
+                ed = self.root / "embeddings" / f"{s}{sfx}"
+                for arm in self.arms:
+                    fin = str(self.pdir(arm, s, p) / "matchups.yaml")
+                    emb.append({"arm": arm, "sensor": s, "product": p,
+                                "run": f"{cd}{q(self.py)} -m {MOD}.embed_views export -y {q(self.model_yaml(arm, s))} "
+                                       f"--matchup {q(fin)} --layers {q(str(ld))} --name {arm}_{s} --out {q(str(ed))} "
+                                       f"--splits {' '.join(EM.get('splits', ['holdout']))} "
+                                       f"--max-per-scene {int(EM.get('max_per_scene', 3000))} --every {int(EM.get('every', 1))}",
+                                "need0": self.tok("layers", s, p), "need1": self.tok("check", arm, s, p)})
+                    if ip:
+                        continue                  # FLOPs / timing once per arm x sensor (first embed product)
+                    flops.append({"arm": arm, "sensor": s,
+                                  "run": f"{cd}{q(self.py)} -m {MOD}.embed_views cost -y {q(self.model_yaml(arm, s))} "
+                                         f"--matchup {q(fin)} --name {arm}_{s} --out {q(str(self.root / 'resources' / 'flops'))}",
+                                  "need0": self.tok("check", arm, s, p)})
+                    bscenes = [r["sit_fuse_input"] for r in win[(s, p)][2]
+                               if r.get("classifier_split") == "holdout" and r.get("sit_fuse_input")]
+                    nb = int((R.get("bench") or {}).get("n_scenes", 6))
+                    bscenes = bscenes[::max(1, len(bscenes) // nb)][:nb] if bscenes else []
+                    if bscenes and (R.get("bench") or {}).get("enabled", True):
+                        bc = self.export_cfg(arm, s, bscenes, self.root / "bench" / f"{arm}_{s}",
+                                             self.adir(arm, s) / "export_bench.yaml")
+                        bench.append({"arm": arm, "sensor": s,
+                                      "run": f"{cd}{meter} --arm {arm}_{s} --stage bench --tag {s} --gpus $LAUNCHER_GPUS "
+                                             f"--exclusive -- {q(self.py)} -m {MOD}.plan_encoder_sweep export-shard --force "
+                                             f"--cfg {q(bc)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
+                                      "need0": self.tok("check", arm, s, p)})
+                views = " ".join(f"--view {arm}_{s}={q(str(ed))}" for arm in self.arms)
+                pair.append({"sensor": s, "product": p,
+                             "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {views} --layers {q(str(ld))} "
+                                    f"--out {q(str(self.root / 'bundles' / f'bundle_{s}{sfx}.npz'))} "
+                                    f"--rep-taxonomy {q(self.rt)} --max-rows {int(EM.get('max_rows', 60000))}",
+                             "prov0": self.tok("bundle", f"{s}{sfx}")})
+            if X.get("enabled", True) and len(self.sensors) > 1:
+                a_s, b_s = X.get("sensors", list(self.sensors)[:2])
+                if ep in self.sensors[a_s]["products"] and ep in self.sensors[b_s]["products"]:
+                    va = " ".join(f"--view {arm}_{a_s}={q(str(self.root / 'embeddings' / f'{a_s}{sfx}'))}" for arm in self.arms)
+                    vb = " ".join(f"--cross {arm}_{b_s}={q(str(self.root / 'embeddings' / f'{b_s}{sfx}'))}" for arm in self.arms)
+                    pair.append({"sensor": "cross", "product": ep,
+                                 "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {va} {vb} "
+                                        f"--layers {q(str(self.layers_dir(a_s, ep)))} "
+                                        f"--out {q(str(self.root / 'bundles' / f'bundle_cross{sfx}.npz'))} --rep-taxonomy {q(self.rt)} "
+                                        f"--max-rows {int(EM.get('max_rows', 60000))} --max-dt-minutes {float(X.get('max_dt_minutes', 10))} "
+                                        f"--max-km {float(X.get('max_km', 3.0))}", "prov0": self.tok("bundle", f"cross{sfx}")})
         rtc = str(self.root / "rep_taxonomy" / "paired_views_smoke_encoder_sweep.yaml")
         rt = [{"study": "paired_views", "run": f"{q(self.py)} -m {MOD}.plan_encoder_sweep rt-config {q(str(self.path))} --out {q(rtc)} && "
                       f"cd {q(self.rt)} && PYTHONPATH={q(self.rt)}:$PYTHONPATH {q(self.py)} -m "
@@ -590,13 +719,34 @@ class Sweep:
         return j
 
     # ------------------------------------------------------------------ Rep_Taxonomy config
+    def embed_products(self):
+        EM = (self.reg.get("analysis") or {}).get("embed") or {}
+        ps = EM.get("products") or [EM.get("product", "smoke")]
+        allp = {p for S in self.sensors.values() for p in S["products"]}
+        return [p for p in ps if p in allp]
+
+    @staticmethod
+    def bsuffix(p):
+        return "" if p == "smoke" else f"_{p}"
+
+    def bundle_keys(self):
+        """{bundle key: (sensor or 'cross', product)}; smoke keeps the old keys (tempo, goes, cross)."""
+        out = {}
+        for p in self.embed_products():
+            for s, S in self.sensors.items():
+                if p in S["products"]:
+                    out[f"{s}{self.bsuffix(p)}"] = (s, p)
+            if len(self.sensors) > 1:
+                out[f"cross{self.bsuffix(p)}"] = ("cross", p)
+        return out
+
     def sample_rt_config(self, bundles=None, write_to=None):
         arms = list(self.arms)
         base = self.baseline
         floor = (self.reg.get("analysis") or {}).get("embed", {}).get("seed_floor", ["dbn_seed1", "dbn_win"])
         sens = list(self.sensors)
-        bundles = bundles or {s: {"path": str(self.root / "bundles" / f"bundle_{s}.npz"), "targets": None}
-                              for s in sens + (["cross"] if len(sens) > 1 else [])}
+        keys = self.bundle_keys()
+        bundles = bundles or {k: {"path": str(self.root / "bundles" / f"bundle_{k}.npz"), "targets": None} for k in keys}
         pv = {"out_dir": str(self.root / "rep_taxonomy"), "inputs": {k: v["path"] for k, v in bundles.items()},
               "max_rows": 20000, "debiased_max_rows": 3000,
               "metrics": ["linear_cka", "linear_cka_debiased", "knn_jaccard", "procrustes", "ridge_r2"],
@@ -608,37 +758,39 @@ class Sweep:
         def v(b, arm, s):
             return f"{b}:view__{arm}_{s}"
 
-        for s in sens:
-            if s not in bundles:
+        for b, (s, p) in keys.items():
+            if s == "cross" or b not in bundles:
                 continue
             for arm in arms:
                 if arm != base:
-                    pv["pairs"].append([v(s, arm, s), v(s, base, s)])
+                    pv["pairs"].append([v(b, arm, s), v(b, base, s)])
             fl = [a for a in floor if a in arms]
             if len(fl) == 2:
-                pv["pairs"].append([v(s, fl[0], s), v(s, fl[1], s)])
+                pv["pairs"].append([v(b, fl[0], s), v(b, fl[1], s)])
                 for arm in arms:
                     if arm in fl or arm == base:
                         continue
                     for met in ("linear_cka", "procrustes"):
-                        pv["contrasts"].append({"name": f"{arm}_{s}_vs_seed_floor_{met}", "metric": met,
-                                                "pair_1": [v(s, arm, s), v(s, fl[1], s)],
-                                                "pair_2": [v(s, fl[0], s), v(s, fl[1], s)]})
-            pv["probes"]["views"] += [v(s, arm, s) for arm in arms]
-            tg = bundles[s].get("targets")
-            pv["probes"]["targets"] += [f"{s}:target__{t}" for t in (tg if tg is not None else
+                        pv["contrasts"].append({"name": f"{arm}_{b}_vs_seed_floor_{met}", "metric": met,
+                                                "pair_1": [v(b, arm, s), v(b, fl[1], s)],
+                                                "pair_2": [v(b, fl[0], s), v(b, fl[1], s)]})
+            pv["probes"]["views"] += [v(b, arm, s) for arm in arms]
+            tg = bundles[b].get("targets")
+            pv["probes"]["targets"] += [f"{b}:target__{t}" for t in (tg if tg is not None else
                                                                      ["solar_zenith", "local_solar_hour", "edge_km"])
                                         if not t.startswith("maxprob_")]
-        if "cross" in bundles and len(sens) > 1:
-            a_s, b_s = ((self.reg.get("analysis") or {}).get("embed", {}).get("cross_sensor", {})
-                        .get("sensors", sens[:2]))
+        a_s, b_s = ((self.reg.get("analysis") or {}).get("embed", {}).get("cross_sensor", {}).get("sensors", sens[:2]))
+        for b, (s, p) in keys.items():
+            if s != "cross" or b not in bundles:
+                continue
             for arm in arms:
-                pv["pairs"].append([v("cross", arm, a_s), v("cross", arm, b_s)])
-                pv["label_pairs"].append([f"cross:labels__{arm}_{a_s}", f"cross:labels__{arm}_{b_s}"])
+                pv["pairs"].append([v(b, arm, a_s), v(b, arm, b_s)])
+                pv["label_pairs"].append([f"{b}:labels__{arm}_{a_s}", f"{b}:labels__{arm}_{b_s}"])
                 if arm != base:
-                    pv["contrasts"].append({"name": f"{arm}_sensor_consistency_vs_{base}", "metric": "linear_cka",
-                                            "pair_1": [v("cross", arm, a_s), v("cross", arm, b_s)],
-                                            "pair_2": [v("cross", base, a_s), v("cross", base, b_s)]})
+                    pv["contrasts"].append({"name": f"{arm}_sensor_consistency{self.bsuffix(p)}_vs_{base}",
+                                            "metric": "linear_cka",
+                                            "pair_1": [v(b, arm, a_s), v(b, arm, b_s)],
+                                            "pair_2": [v(b, base, a_s), v(b, base, b_s)]})
         known = {b for b, d in bundles.items() if d.get("views") is not None}
         if known:                                 # drop references to arms not (yet) in the written bundles
             have = {f"{b}:{pre}{n}" for b, d in bundles.items() if b in known
