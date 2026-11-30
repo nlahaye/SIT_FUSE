@@ -115,14 +115,36 @@ def binary_metrics(p, y, w, pred, ent):
     return o
 
 
-def strata(df, cols, spec):
-    """(layer, bin label, mask) per stratum; spec[layer] = {bins | quantiles | categorical, labels}."""
-    yield "all", "all", np.ones(len(df), bool)
+def _date_strata(df, ranges):
+    """{name: [start, end]} (inclusive UTC days) -> (name, mask) from the pixel time."""
+    d = pd.to_datetime(df["time"], utc=True, errors="coerce").dt.tz_localize(None).dt.normalize()
+    for name, (lo, hi) in (ranges or {}).items():
+        yield str(name), ((d >= pd.Timestamp(str(lo))) & (d <= pd.Timestamp(str(hi)))).to_numpy()
+
+
+def strata(df, cols, spec, _all=True):
+    """(layer, bin label, mask) per stratum; spec[layer] = {bins | quantiles | categorical, labels},
+    {dates: {name: [start, end]}} (e.g. event from the scene day) or {cross: [layer_a, layer_b]} (every pair of
+    bins of two other strata, e.g. event x water)."""
+    if _all:
+        yield "all", "all", np.ones(len(df), bool)
     for layer, s in (spec or {}).items():
+        s = s or {}
+        if s.get("dates"):
+            for name, m in _date_strata(df, s["dates"]):
+                yield layer, name, m
+            continue
+        if s.get("cross"):
+            la, lb = s["cross"][:2]
+            A = list(strata(df, cols, {la: spec.get(la)}, _all=False))
+            B = list(strata(df, cols, {lb: spec.get(lb)}, _all=False))
+            for _, na, ma in A:
+                for _, nb, mb in B:
+                    yield layer, f"{na}|{nb}", ma & mb
+            continue
         if layer not in df:
             continue
         v = df[layer].to_numpy(float)
-        s = s or {}
         if s.get("categorical") or (cols.get(layer) or {}).get("categorical"):
             labels = {float(k): str(n) for k, n in (s.get("labels") or {}).items()}
             for u in np.unique(v[np.isfinite(v)]):

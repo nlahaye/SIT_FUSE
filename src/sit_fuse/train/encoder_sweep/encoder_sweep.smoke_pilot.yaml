@@ -1,5 +1,5 @@
 # =============================================================================
-# SIT-FUSE smoke / fire encoder sweep pilot (TEMPO + GOES-18, Park Fire window)
+# SIT-FUSE smoke / fire encoder sweep pilot (TEMPO + GOES-18; Park 2024, LA 2025, Oregon 2026 fire)
 #
 #   cd /home/nlahaye/SIT_FUSE/src/sit_fuse/train
 #   python -m sit_fuse.train.encoder_sweep.plan_encoder_sweep plan encoder_sweep/encoder_sweep.smoke_pilot.yaml
@@ -25,13 +25,32 @@ launcher:
   pin_cpus: true
   nice: 5
 
-# Small but representative window: Park Fire, 7 days (smoke + fire, day / night, plume growth and decay).
-# The window must contain dev, calibration and holdout scenes of the pinned production splits (plan stops
-# otherwise). Enable la_fires_2025 for a second event (winter, coastal, Santa Ana) and between-event CIs.
+# Evaluation window (matchups for UQ, analysis, embeddings). Every product must have dev, calibration and holdout
+# scenes of the pinned production splits in it (plan stops otherwise). events.<e>.products limits an event to
+# some products. LA is on: winter, coastal, Santa Ana regime with most of the smoke over the Pacific, and it gives
+# between-event intervals. Oregon 2026 adds the 2026 fire holdout days (17 and 21 Jul) and is evaluated for smoke too
+# wherever the smoke matchups have records on those days (an event without records for a product is skipped).
 window:
   events:
     park_fire_2024: {start: 2024-07-25, end: 2024-07-31}
-    la_fires_2025: {start: 2025-01-09, end: 2025-01-12, enabled: false}
+    la_fires_2025: {start: 2025-01-07, end: 2025-01-13}
+    oregon_2026: {start: 2026-07-15, end: 2026-07-21}    # CHECK: 2026 holdout / calibration days in the matchups
+
+# Encoder training days of the retrained arms (default: window). Days with a holdout or calibration scene of any
+# product of the sensor are always removed (train.exclude_splits), so with the pinned LA splits the trainable LA
+# days are the dev days: 7 Jan (Palisades ignition, plume carried SW over the Pacific), 9 Jan (Palisades + Eaton,
+# offshore plume over the Channel Islands) and 13 Jan. 8 and 10 Jan (heaviest offshore smoke) are calibration days,
+# and 11-12 Jan are holdout. To also train on 8 / 10 Jan set train.exclude_splits: [holdout] (the calibrator is then
+# fit on encoder-seen scenes) or re-pin those days to dev in the matchup splits.
+train_window:
+  events:
+    park_fire_2024: {start: 2024-07-25, end: 2024-07-31}
+    la_fires_2025: {start: 2025-01-07, end: 2025-01-13}
+    # Oregon: the base TEMPO config has ~400 scenes on these days; its holdout / calibration days (e.g. 17 and 21 Jul)
+    # are removed like any other. The scene count does not swamp LA: SIT-FUSE sampling divides each scene's weight
+    # by its sampling.groups size, and every training file is labelled by season (2024JJA / 2025DJF / 2026JJA), so
+    # each event gets roughly equal sampling mass.
+    oregon_2026: {start: 2026-07-15, end: 2026-07-21}
 
 defaults:
   model_overrides:
@@ -49,7 +68,10 @@ sensors:
     tiled_overrides: {}
     arm_overrides: {}
   tempo:
-    model_yaml: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/model/tempo_v04_st_bb.yaml
+    # Latest TEMPO DBN config (scene-split derived). Its data.delete_chans (278 channels -> 1778 used) is inherited by
+    # every retrained arm and checked at plan time; dbn_prod uses this YAML for head export / embeddings / FLOPs, so
+    # its out_dir must hold the production TEMPO encoder whose head outputs are in the matchups.
+    model_yaml: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/model/tempo_park_st_bb_strat.yaml   # CHECK: location
     export_template: export_config.example.yaml
     file_date: {regex: "(\\d{8})T", format: "%Y%m%d"}
     products:
@@ -57,6 +79,11 @@ sensors:
       fire: {uq_config: uq_config.example.fire.yaml}
     tiled_overrides:
       encoder: {subset_training: 5000}       # 16 x 16 x 1778 tiles: keep the tile subset in RAM
+    # Optional third training source (train.sources: [..., glob]): every L1 scene on the train days, not only the
+    # matchup granules. The regex keeps the radiance files and drops the .RGB.tif / .UV_RGB.tif products.
+    train_glob:
+      glob: /data/nlahaye/remoteSensing/RAD_L1_V04/TEMPO_RAD_L1_V04_*.tif
+      regex: "^TEMPO_RAD_L1_V04_\\d{8}T\\d{6}Z_S\\d{3}G\\d{2}\\.tif$"
     arm_overrides: {}
 
 # Arm order = training order within a sensor (train.max_concurrent chains per sensor).
@@ -187,6 +214,14 @@ arms:
 train:
   cpus: 5
   max_concurrent: {goes: 4, tempo: 4}       # parallel training chains per sensor (one GPU each)
+  # Training scenes: base = files_train of the sensor model YAML, matchups = sit_fuse_input of the smoke and fire
+  # matchup records (the granules over the fires, incl. the offshore LA plume), glob = sensors.<s>.train_glob.
+  # The latest TEMPO config has no Park scenes after 24 Jul and no LA scenes after 7 Jan, so "matchups" is what
+  # brings in the Park window and the LA smoke days. Per-arm list: arms/<arm>/<sensor>/train_files.csv.
+  sources: [base, matchups]                 # add glob to train on every TEMPO L1 scan of the LA days
+  exclude_splits: [holdout, calibration]    # whole days removed from training (any product of the sensor)
+  buffer_days: 0                            # 0 = same-day exclusion (hourly scenes, >= 1 day apart is enough)
+  max_scenes_per_day: null                  # e.g. 24 to stop the long summer days outweighing LA
 
 uq:
   models: [hist_gradient_boosting, hard_assignment]
@@ -217,6 +252,12 @@ analysis:
     firms_dist_km: {bins: [0, 5, 25, 100, 100000], labels: [near_fire, local, regional, far]}
     edge_km: {bins: [-100000, -5, 0, 5, 25, 100000], labels: [core, edge_in, edge_out, near, far]}
     water: {categorical: true, labels: {0: land, 1: water}}
+    event:                                  # from the pixel's UTC day (same ranges as window.events)
+      dates:
+        park_fire_2024: [2024-07-25, 2024-07-31]
+        la_fires_2025: [2025-01-07, 2025-01-13]
+        oregon_2026: [2026-07-15, 2026-07-21]
+    event_water: {cross: [event, water]}    # e.g. la_fires_2025|water: skill on the offshore LA plume per arm
   layers:
     goes: &layers
       - {name: solar, kind: solar}
@@ -267,7 +308,7 @@ analysis:
     tempo: *layers
 
   embed:
-    product: smoke                          # Rep_Taxonomy pixels: smoke lattice of each sensor
+    products: [smoke, fire]                 # Rep_Taxonomy pixels: smoke and fire lattices of each sensor
     splits: [holdout]
     max_per_scene: 3000
     every: 1

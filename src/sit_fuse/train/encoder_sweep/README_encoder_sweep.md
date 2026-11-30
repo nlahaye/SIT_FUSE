@@ -8,12 +8,54 @@ comparisons, FLOPs, an exclusive timing benchmark and an energy/water ledger sum
 
 ## Window
 
-The pilot uses the Park Fire, 25–31 July 2024. Seven days give day and night scenes, plume growth and decay, and
-active-fire and smoke-only pixels. The window must contain dev, calibration and holdout scenes from the pinned
-production splits (observing days at least one day apart), or the plan stops. GOES matchups are thinned to one
-scene per 30 min. The LA fires (9–12 January 2025) are set up but disabled. Turning them on adds a winter, coastal
-regime and gives intervals between events. With Park only, intervals come from blocks within the window
-(3 h × 1° tiles).
+Evaluation window (`window.events`), used for matchups, UQ, analysis and embeddings:
+
+| Event | Days | Products | Role |
+|---|---|---|---|
+| park_fire_2024 | 25–31 Jul 2024 | smoke, fire | Summer, inland; day and night, plume growth and decay |
+| la_fires_2025 | 7–13 Jan 2025 | smoke, fire | Winter, coastal Santa Ana regime; most of the smoke is over the Pacific |
+| oregon_2026 | 15–21 Jul 2026 | smoke, fire | 2026 fire holdout days (17, 21 Jul); smoke where the smoke matchups have records |
+
+Each product must have dev, calibration and holdout scenes from the pinned production splits in the window
+(observing days at least one day apart), or the plan stops. `events.<e>.products` limits an event to some
+products. GOES matchups are thinned to one scene per 30 min. With two or more events, intervals are computed
+between events. Otherwise they come from blocks within the window (3 h × 1° tiles).
+
+## Encoder training data
+
+The retrained arms (`dbn_win`, `dbn_seed1`, and the alternative encoders) train on `train_window` (default:
+`window`). Each arm inherits the sensor model YAML (`sensors.<s>.model_yaml`, for TEMPO
+`tempo_park_st_bb_strat.yaml`) and replaces only the file lists.
+The registry trains on all three events. Oregon has about 400 base TEMPO scenes against a few dozen for LA, but
+this does not swamp LA. SIT-FUSE sampling divides each scene's weight by its `sampling.groups` size, and every
+training file has a season label (2024JJA, 2025DJF, 2026JJA). Each event therefore gets roughly equal sampling
+mass.
+
+- Sources (`train.sources`):
+  - `base`: `files_train` from the model YAML.
+  - `matchups`: the `sit_fuse_input` of the smoke and fire matchup records, i.e. the granules over the fires,
+    including the offshore LA plume.
+  - `glob`: optional; every L1 scene on the train days (`sensors.<s>.train_glob`; the TEMPO regex drops the
+    .RGB and .UV_RGB files).
+
+  The latest TEMPO config has no Park scenes after 24 Jul and no LA scenes after 7 Jan, so `matchups` is the
+  source that adds the window days.
+- Held-out days: any day with a holdout or calibration scene of any product of the sensor is removed whole
+  (`train.exclude_splits`, `train.buffer_days`). With the pinned splits, the LA training days are 7 Jan (Palisades
+  plume carried SW over the Pacific), 9 Jan (Palisades + Eaton plumes over the Channel Islands) and 13 Jan. 8 and
+  10 Jan carry the heaviest offshore smoke but are calibration days. They can be added with
+  `exclude_splits: [holdout]` (the calibrator is then fit on encoder-seen scenes) or by re-pinning them to dev.
+  For Oregon, the pinned 2026 fire holdout days (17 and 21 Jul for both sensors) are removed the same way.
+- Channels: `data.delete_chans`, `number_channels` and `chan_dim` come from the model YAML (TEMPO: 278 deleted,
+  1778 used). The plan stops if an arm override changes them, unless the arm sets `allow_channel_change: true`.
+  The SIT-FUSE readers apply `delete_chans` during training, head export and embedding.
+- Other settings: `files_test` / `files_holdout` are set to the window scenes and `files_val_scenes` is filtered
+  to the training days. Added files get a season label in `sampling.groups` (e.g. 2025DJF), so stratified
+  sampling still balances summer and winter. `train.max_scenes_per_day` caps the long summer days.
+- Each arm writes the scenes it trains on, with day, source and season, to `arms/<arm>/<sensor>/train_files.csv`.
+  `plan` prints the per-day counts.
+- `dbn_prod` is not retrained. Its model YAML must point at the production encoder that produced the matchup head
+  outputs.
 
 ## Arms
 
@@ -81,12 +123,20 @@ Caveats:
   days.
 - Strata with few positives (night, water) have wide intervals.
 
+Stratum types in `analysis.strata`: `bins`, `quantiles`, `categorical`, `dates` (a named UTC-day range, e.g.
+`event`) and `cross` (all bin pairs of two strata). `event_water` reports skill on, for example,
+`la_fires_2025|water` per arm against `dbn_prod`, which tests whether the added offshore-smoke training days
+help the LA plume.
+
 ## Representation comparison (Rep_Taxonomy)
 
 The comparison uses `embed_views.py` and Rep_Taxonomy `intercompare/paired_views.py`.
 
-- Embeddings come from the smoke holdout lattice (up to 3,000 pixels per scene) for every arm and sensor. Rows
-  are matched across arms, and also across sensors (TEMPO vs GOES within 10 min and 3 km).
+- Embeddings come from the holdout lattice of each product in `analysis.embed.products` (default smoke and
+  fire; up to 3,000 pixels per scene) for every arm and sensor. Rows are matched across arms, and also across
+  sensors (TEMPO vs GOES within 10 min and 3 km).
+- Bundle keys: smoke keeps `tempo`, `goes`, `cross`; fire is `tempo_fire`, `goes_fire`, `cross_fire`
+  (`bundles/bundle_<key>.npz`, `embeddings/<sensor>[_fire]`). FLOPs and timing are run once per arm and sensor.
 - Each bundle stores views, cluster labels and probe targets (physical layers with at least 98% coverage, plus
   the reference).
 - Metrics: linear CKA (plain and debiased), kNN Jaccard, Procrustes, ridge R² in both directions, ARI / AMI of
@@ -95,7 +145,7 @@ The comparison uses `embed_views.py` and Rep_Taxonomy `intercompare/paired_views
 - `rt-config` writes the paired-views YAML from the bundles that actually exist. Missing arms and dropped
   targets are left out. The expected layout is in
   `Rep_Taxonomy/reptaxonomy/config/sample/paired_views_smoke_encoder_sweep.yaml`.
-- Bundle groups are UTC day × 1° tile. With one holdout day, intervals reflect spatial blocks only.
+- Bundle groups are UTC day × 1° tile.
 
 ## Run
 
