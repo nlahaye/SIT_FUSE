@@ -366,6 +366,44 @@ class SFDatasetConv(SFDataset):
         pass
 
 
+def run_data_prep_conv(yml_conf):
+    """
+    Training-sample prep for tiled encoders (data.tile: true; conv DBN, MAE, I-JEPA, BYOL), called by
+    sf_dataset.run_data_prep. Writes <out_dir>/train_data.npy (N, C, H, W tiles, normalized),
+    train_data.indices.npy and encoder_data_transform.ckpt (per-channel mean / std, plain floats so that
+    torch.load works with weights_only). get_train_dataset_sf and the tiled prediction datasets read these.
+    """
+    d = yml_conf["data"]
+    out_dir = yml_conf["output"]["out_dir"]
+    os.makedirs(out_dir, exist_ok=True)
+
+    stratify_data = (yml_conf.get("encoder") or {}).get("training", {}).get("stratify_data")
+    if stratify_data is not None and "kmeans" not in stratify_data:
+        stratify_data = dict(stratify_data, reader=get_read_func(stratify_data["reader"]))
+
+    x2 = SFDatasetConv()
+    x2.read_and_preprocess_data(d["files_train"], get_read_func(d["reader_type"]), d["reader_kwargs"],
+                                delete_chans=d["delete_chans"], valid_min=d["valid_min"], valid_max=d["valid_max"],
+                                fill_value=d["fill_value"], chan_dim=d["chan_dim"],
+                                transform_chans=d["transform_default"]["chans"],
+                                transform_values=d["transform_default"]["transform"], transform=None,
+                                tile=True, tile_size=d["tile_size"], tile_step=d["tile_step"],
+                                subset_training=yml_conf["encoder"]["subset_training"], stratify_data=stratify_data,
+                                basic_preprocess=False, min_valid_fraction=d.get("min_valid_fraction", 0.5))
+
+    def _np(a):
+        return a.detach().cpu().numpy() if torch.is_tensor(a) else np.asarray(a)
+
+    data, tgts = _np(x2.data_full), _np(x2.targets_full)
+    np.save(os.path.join(out_dir, "train_data.indices"), tgts)
+    np.save(os.path.join(out_dir, "train_data"), data)
+    if getattr(x2, "mean_per_channel", None):
+        state_dict = {"mean_per_channel": [float(m) for m in x2.mean_per_channel],
+                      "std_per_channel": [float(s) for s in x2.std_per_channel]}
+        torch.save(state_dict, os.path.join(out_dir, "encoder_data_transform.ckpt"))
+    print("run_data_prep_conv:", os.path.join(out_dir, "train_data.npy"), tuple(data.shape), flush=True)
+
+
 def main(yml_fpath):
     #Translate config to dictionary 
     yml_conf = read_yaml(yml_fpath)
