@@ -27,7 +27,8 @@ Arm kinds
   retrain     base model YAML (sensor model_yaml) deep-merged with defaults.model_overrides, the arm model_overrides,
               sensors.<s>.tiled_overrides (tiled arms) and sensors.<s>.arm_overrides.<arm>; data.delete_chans /
               number_channels are kept from the base YAML (plan stops if an override changes them, unless the arm
-              sets allow_channel_change: true); files_train = train_window days (default: window) from
+              sets allow_channel_change: true); tiled arms then get number_channels = tile_size[2] (channels left
+              after delete_chans; ConvDBN reads it as its input channel count); files_train = train_window days (default: window) from
               train.sources (base files_train, matchup inputs, sensors.<s>.train_glob) minus every day that holds
               a train.exclude_splits scene (default holdout + calibration) in any product matchup of the sensor
               (+/- train.buffer_days); files_test restricted to the window; weights in
@@ -447,6 +448,8 @@ class Sweep:
             y = merge(y, S.get("tiled_overrides"))
         y = merge(y, (S.get("arm_overrides") or {}).get(arm))
         self.check_channels(arm, s, base, y)
+        if tiled:
+            self.set_tiled_channels(arm, s, y)
         if "seed" in A:
             y["seed"] = A["seed"]
         fd = S["file_date"]
@@ -471,7 +474,8 @@ class Sweep:
         self.adir(arm, s).mkdir(parents=True, exist_ok=True)
         man.to_csv(self.adir(arm, s) / "train_files.csv", index=False)
         by = man.groupby(["event", "date"]).size()
-        ch = int(y["data"].get("number_channels", 0)) - len(y["data"].get("delete_chans") or [])
+        ch = (int(y["data"]["tile_size"][2]) if tiled
+              else int(y["data"].get("number_channels", 0)) - len(y["data"].get("delete_chans") or []))
         self.report.append(f"  {arm}/{s}: {y.get('encoder_type')} tiled={tiled} channels={ch} "
                            f"(delete_chans={len(y['data'].get('delete_chans') or [])}) files_train="
                            f"{len(y['data']['files_train'])} files_test={len(y['data']['files_test'])} -> {wd}")
@@ -539,6 +543,18 @@ class Sweep:
                              f"reused. Move it aside or set arms.{arm}.out_dir.{s} to a new directory")
         wd.mkdir(parents=True, exist_ok=True)
         own.write_text(tag + "\n")
+
+    def set_tiled_channels(self, arm, s, y):
+        """Tiled arms: data.number_channels = channels after delete_chans (= tile_size[2]). ConvDBN reads its input
+        channel count from data.number_channels (pretrain_encoder, finetune_dc_mlp_head,
+        train_heirarchichal_deep_cluster, generate_output), while the tiles carry the post-deletion channels; the
+        other tiled encoders read tile_size[2]. Run after check_channels, which compares against the raw base count."""
+        d = y["data"]
+        ch = int(d.get("number_channels", 1)) - len(d.get("delete_chans") or [])
+        if int(d["tile_size"][2]) != ch and not self.arms[arm].get("allow_channel_change"):
+            raise ValueError(f"{arm}/{s}: data.tile_size[2]={d['tile_size'][2]} but number_channels - "
+                             f"len(delete_chans) = {ch}; set allow_channel_change: true to keep it")
+        d["number_channels"] = int(d["tile_size"][2])
 
     def check_channels(self, arm, s, base, y):
         """data.delete_chans / number_channels / chan_dim must match the sensor base YAML (same input channels for
