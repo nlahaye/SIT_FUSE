@@ -31,6 +31,21 @@ from torchvision import transforms
 import numpy as np
 import uuid
 
+def _load_pl(cls, path, **kwargs):
+    """
+    Load a SIT-FUSE Lightning checkpoint. Several *_DC modules (CDBN_DC, BYOL_DC, IJEPA_DC, MAE_DC, Clay_DC,
+    DeepCluster) keep their encoder module in the saved hyperparameters, which torch>=2.6's default
+    weights_only=True load rejects (e.g. learnergy ConvDBN). These are locally trained checkpoints, so they are
+    loaded with weights_only=False; Lightning versions without that argument fall back to the old call.
+    """
+    try:
+        return cls.load_from_checkpoint(path, weights_only=False, **kwargs)
+    except TypeError as e:
+        if "weights_only" not in str(e):
+            raise
+        return cls.load_from_checkpoint(path, **kwargs)
+
+
 #TODO add back in multi-layer heir
 class Heir_DC(pl.LightningModule):
     #take pretrained model path, number of classes, learning rate, weight decay, and drop path as input
@@ -52,9 +67,9 @@ class Heir_DC(pl.LightningModule):
         #define model layers
         self.pretrained_model = None
         if encoder_type is None:
-            self.pretrained_model = DeepCluster.load_from_checkpoint(pretrained_model_path, img_size=int(yml_conf["data"]["tile_size"][0]*yml_conf["data"]["tile_size"][1]), in_chans=yml_conf["data"]["tile_size"][2]) #Why arent these being saved
+            self.pretrained_model = _load_pl(DeepCluster, pretrained_model_path, img_size=int(yml_conf["data"]["tile_size"][0]*yml_conf["data"]["tile_size"][1]), in_chans=yml_conf["data"]["tile_size"][2]) #Why arent these being saved
         elif "pca" in encoder_type:
-            self.pretrained_model = PCA_DC.load_from_checkpoint(pretrained_model_path, pretrained_model=encoder)
+            self.pretrained_model = _load_pl(PCA_DC, pretrained_model_path, pretrained_model=encoder)
             self.encoder = encoder
             for param in self.pretrained_model.mlp_head.parameters():
                 param.requires_grad = False
@@ -63,13 +78,13 @@ class Heir_DC(pl.LightningModule):
 
         elif "dbn" in encoder_type:
             if encoder_type == "conv_dbn":
-                self.pretrained_model = CDBN_DC.load_from_checkpoint(pretrained_model_path, pretrained_model=encoder)
+                self.pretrained_model = _load_pl(CDBN_DC, pretrained_model_path, pretrained_model=encoder)
                 self.encoder = self.pretrained_model.segmentor.encoder
                 self.pretrained_model.eval()
                 self.pretrained_model.pretrained_model.eval()
                 self.pretrained_model.mlp_head.eval()
             else:
-                self.pretrained_model = DBN_DC.load_from_checkpoint(pretrained_model_path, pretrained_model=encoder)
+                self.pretrained_model = _load_pl(DBN_DC, pretrained_model_path, pretrained_model=encoder)
                 self.encoder = encoder
                 self.pretrained_model.eval()
                 self.pretrained_model.pretrained_model.eval()
@@ -83,7 +98,7 @@ class Heir_DC(pl.LightningModule):
                 param.requires_grad = False
 
         elif encoder_type == "ijepa":
-            self.pretrained_model = IJEPA_DC.load_from_checkpoint(pretrained_model_path)
+            self.pretrained_model = _load_pl(IJEPA_DC, pretrained_model_path)
             self.pretrained_model.pretrained_model.model.mode = "test"
             self.pretrained_model.eval()
             self.pretrained_model.pretrained_model.eval()
@@ -102,7 +117,7 @@ class Heir_DC(pl.LightningModule):
             #self.pretrained_model.pretrained_model.model.layer_dropout = 0.0
         elif encoder_type == "byol":
             self.encoder = encoder
-            self.pretrained_model = BYOL_DC.load_from_checkpoint(pretrained_model_path)
+            self.pretrained_model = _load_pl(BYOL_DC, pretrained_model_path)
             self.pretrained_model.eval()
             self.pretrained_model.pretrained_model.eval()
 
@@ -111,13 +126,13 @@ class Heir_DC(pl.LightningModule):
             for param in self.pretrained_model.parameters():
                 param.requires_grad = False
         elif encoder_type == "clay":
-            self.pretrained_model = Clay_DC.load_from_checkpoint(pretrained_model_path)
+            self.pretrained_model = _load_pl(Clay_DC, pretrained_model_path)
             self.encoder = self.pretrained_model.pretrained_model.encoder
         elif encoder_type == "mae":
-            self.pretrained_model = MAE_DC.load_from_checkpoint(pretrained_model_path)
+            self.pretrained_model = _load_pl(MAE_DC, pretrained_model_path)
             self.encoder = self.pretrained_model.segmentor.encoder
         else: 
-            self.pretrained_model = DeepCluster.load_from_checkpoint(pretrained_model_path) #Why arent these being saved
+            self.pretrained_model = _load_pl(DeepCluster, pretrained_model_path) #Why arent these being saved
 
         self.encoder_type = encoder_type
         self.num_classes = num_classes       

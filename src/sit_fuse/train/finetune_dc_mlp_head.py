@@ -650,7 +650,50 @@ def run_tuning_outside(yml_fpath):
     run_tuning(yml_conf)
 
 
+def _full_model_dir(yml_conf):
+    """<output.out_dir>[/<logger.log_out_dir> with wandb]/full_model (where every dc_* writes deep_cluster.ckpt)."""
+    save_dir = yml_conf["output"]["out_dir"]
+    if yml_conf["logger"]["use_wandb"]:
+        save_dir = os.path.join(save_dir, yml_conf["logger"]["log_out_dir"])
+    return os.path.join(save_dir, "full_model")
+
+
+def _tuning_complete(yml_conf):
+    """
+    Resume check for the cluster-head stage. A completed run writes full_model/.tuning_done. Runs from before
+    the marker existed are accepted when full_model/deep_cluster.ckpt reached the last configured epoch.
+    """
+    full_dir = _full_model_dir(yml_conf)
+    ckpt = os.path.join(full_dir, "deep_cluster.ckpt")
+    done = os.path.join(full_dir, ".tuning_done")
+    if not os.path.exists(ckpt):
+        return False
+    if os.path.exists(done):
+        return True
+    max_epochs = int(yml_conf["cluster"]["training"]["epochs"])
+    try:
+        try:
+            state = torch.load(ckpt, map_location="cpu", weights_only=False, mmap=True)
+        except Exception:
+            state = torch.load(ckpt, map_location="cpu", weights_only=False)
+        epoch = int(state.get("epoch", -1))
+        del state
+    except Exception as e:
+        print("WARNING: could not read", ckpt, "(" + str(e) + "); retraining cluster heads")
+        return False
+    if epoch + 1 >= max_epochs:
+        open(done, "w").close()
+        return True
+    print("WARNING:", ckpt, "stopped at epoch", epoch + 1, "of", max_epochs, "; retraining cluster heads")
+    return False
+
+
 def run_tuning(yml_conf):
+
+    # Resume: skip when full_model/deep_cluster.ckpt is complete (cluster.training.overwrite_model: true retrains).
+    if not yml_conf["cluster"]["training"].get("overwrite_model", False) and _tuning_complete(yml_conf):
+        print("Cluster-head tuning already complete:", os.path.join(_full_model_dir(yml_conf), "deep_cluster.ckpt"))
+        return
 
     # Thread/CPU throttling from the `compute:` YAML section; the budget is split across DDP ranks.
     training = yml_conf["cluster"]["training"]
@@ -682,6 +725,10 @@ def run_tuning(yml_conf):
             dc_PCA(yml_conf, dataset)
     else:
         train_dc_no_pt(yml_conf, dataset)
+
+    if int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0"))) == 0:
+        os.makedirs(_full_model_dir(yml_conf), exist_ok=True)
+        open(os.path.join(_full_model_dir(yml_conf), ".tuning_done"), "w").close()
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
