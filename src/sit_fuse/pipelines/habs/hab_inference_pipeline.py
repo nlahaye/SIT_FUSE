@@ -569,7 +569,7 @@ def run_instrument(yml_conf, instrument, key, stages, model=None, load_dataset=N
         if not (need_heads or need_clusters):
             continue
         data = load_dataset(entry)
-        if data is None or data.data_full is None:
+        if data is None or data.data_full is None or len(data.data_full) == 0:   # fully masked scene
             LOG.warning("Skipping %s: no valid samples", base)
             continue
         if need_heads:   # before cluster inference: run_inference pads data_full in place

@@ -66,7 +66,7 @@
 # within 9 cores, e.g. launcher.cpus 5 here and 4 there. Do not run with another plan that uses GPU 0.
 launcher:
   state_dir: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/launch/followon_encoder_sweep
-  gpus: [0]
+  gpus: [1]
   cpus: 9
   pin_cpus: true
   max_parallel: null
@@ -100,7 +100,7 @@ jobs:
     grid:
       yr: [2023, 2025]
     cpus: 1
-    gpu: 0
+    gpu: 1
     priority: 5
     provides: ["{sw}/roles/roles_y{yr}.csv"]
 
@@ -108,7 +108,7 @@ jobs:
   - name: variants
     cmd: "{py} -m {fo}.variants hab -s {cfg}/encoder_sweep_variants.yaml"
     cpus: 1
-    gpu: 0
+    gpu: 1
     priority: 5
     after: [{name: roles, "on": []}]
 
@@ -118,7 +118,7 @@ jobs:
     grid:
       arm: &arms [pca, conv_dbn, ijepa, byol, dbn_seed1, mae, rtdbn]
     cpus: 1
-    gpu: 0
+    gpu: 1
     priority: 5
 
   # encoder pretraining + 800 / 100 cluster heads; whole GPU, one arm at a time, in the listed order;
@@ -126,7 +126,7 @@ jobs:
   - name: train
     cmd: >-
       mkdir -p {sw}/{arm}/config/model &&
-      {meter} --arm {arm} --stage train --gpus 0 --
+      {meter} --arm {arm} --stage train --gpus 1 --
       {py} -m {habs}.hab_training_pipeline -y {sw}/{arm}/train_{arm}.yaml -n 6
     cases:
       - {arm: pca}
@@ -174,7 +174,7 @@ jobs:
       yr: [2023, 2025]
       sp: &species [Pseudo_nitzschia_seriata_group, Pseudo_nitzschia_delicatissima_group, Pseudo_nitzschia_total, pDA]
     cpus: 4
-    gpu: 0
+    gpu: 1
     priority: 2
     after: [{name: variants, "on": []}]
 
@@ -186,7 +186,7 @@ jobs:
       yr: [2023, 2025]
       sp: *species
     cpus: 4
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: heads, "on": [arm]}]
 
@@ -200,7 +200,7 @@ jobs:
           pca_rep, pca_env, conv_dbn_rep, conv_dbn_env, ijepa_rep, ijepa_env, byol_rep, byol_env,
           dbn_seed1_rep, dbn_seed1_env, mae_rep, mae_env, rtdbn_rep, rtdbn_env]
     cpus: 1
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: train_eval_ref, "on": []}, {name: train_eval, "on": []}]
 
@@ -220,7 +220,7 @@ jobs:
       - {sp: pDA,                                  tok: particulate_domoic_acid}
     id_keys: [tok]
     cpus: 2
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: pool, "on": []}]
 
@@ -235,7 +235,7 @@ jobs:
     cases: *tokens
     id_keys: [tok]
     cpus: 2
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: pool, "on": []}]
 
@@ -246,7 +246,7 @@ jobs:
       --sensors snpp,jpss1,jpss2 --start 2023-01-01 --end 2026-09-30
       --every 5 --pixels-per-scene 4000 --out {sw}/composites/dbn_prod
     cpus: 3
-    gpu: 0
+    gpu: 1
     priority: 2
     after: [{name: variants, "on": []}]
 
@@ -258,7 +258,7 @@ jobs:
     grid:
       arm: *arms
     cpus: 3
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: heads, "on": [arm]}]
 
@@ -305,7 +305,7 @@ jobs:
       --view mae_snpp={sw}/embeds/mae_snpp --view mae_jpss1={sw}/embeds/mae_jpss1 --view mae_jpss2={sw}/embeds/mae_jpss2
       --view rtdbn_snpp={sw}/embeds/rtdbn_snpp --view rtdbn_jpss1={sw}/embeds/rtdbn_jpss1 --view rtdbn_jpss2={sw}/embeds/rtdbn_jpss2
     cpus: 2
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: export, "on": []}]
 
@@ -314,7 +314,7 @@ jobs:
       PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.intercompare.paired_views
       -y {rt}/reptaxonomy/config/sample/paired_views_hab_encoder_sweep.yaml
     cpus: 6
-    gpu: 0
+    gpu: 1
     priority: 1
     after: [{name: pair, "on": []}]
 
@@ -336,7 +336,7 @@ jobs:
   # runs once the other jobs have drained; embeddings are deleted afterwards
   - name: bench
     cmd: >-
-      {meter} --arm {arm} --stage inference --tag wk20250701 --gpus 0 --exclusive --
+      {meter} --arm {arm} --stage inference --tag wk20250701 --gpus 1 --exclusive --
       {py} -m {fo}.embed_views export -y {prodyaml} --instrument viirs --key no_trop
       --model-config {mcfg} --model-dir {mdir} --entries-from {prodcfg}/train_model_VIIRS.yaml
       --name {arm} --out {sw}/resources/bench_tmp/{arm} --start 2025-07-01 --end 2025-07-07
@@ -359,6 +359,6 @@ jobs:
       --skill-arm-col variant --skill-col rpss_vs_baseline --skill-filter stratum=overall --skill-arm-suffix _env
       --out {sw}/resources/resources_summary.csv
     cpus: 1
-    gpu: 0
+    gpu: 1
     priority: -1
     after: [{name: bench, "on": []}]

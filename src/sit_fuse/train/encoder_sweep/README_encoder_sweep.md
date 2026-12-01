@@ -58,8 +58,13 @@ mass.
   sampling still balances summer and winter. `train.max_scenes_per_day` caps the long summer days.
 - Each arm writes the scenes it trains on, with day, source and season, to `arms/<arm>/<sensor>/train_files.csv`.
   `plan` prints the per-day counts.
-- `dbn_prod` is not retrained. Its model YAML must point at the production encoder that produced the matchup head
-  outputs.
+- `dbn_prod` (`train: true`) retrains each sensor's production config under the sweep's splits. It uses the
+  config's own `files_train` over all dates, removes every held-out day (`train.exclude_splits` plus or minus
+  `train.buffer_days`) and thins to the sensor cadence. It then gets its own head export and UQ, like the other arms.
+  Weights go to `arms.dbn_prod.out_dir.<sensor>` (`config` means the model YAML's `out_dir`), or by default to
+  `<weights_root>/dbn_prod/<sensor>`. That directory must be new or empty, so no encoder, `train_data.npy` or
+  `encoder_scaler.pkl` from other splits is reused; `plan` marks it with `.encoder_sweep_owner`. With
+  `train: false`, the production weights and matchup head outputs are reused as they are.
 
 ## Data pull
 
@@ -102,7 +107,7 @@ L1 data is already on disk.
 
 | Arm | Kind | Role |
 |---|---|---|
-| dbn_prod | production | Production `GOES_TEMPO_UPDATED` encoders with their existing head outputs; nothing is retrained |
+| dbn_prod | production, train | Production configs retrained on their own training scenes minus the held-out days (TEMPO into `SF_TEMPO_V04_V2`, GOES into the sweep weights folder) |
 | dbn_win | retrain, seed 0 | Same DBN trained on window data only: the fair baseline for the other retrained arms |
 | dbn_seed1 | retrain, seed 1 | dbn_seed1 vs dbn_win is the retraining floor (difference from the seed alone) |
 | pca, conv_dbn, byol, ijepa, mae | retrain | Alternative encoders (HAB sweep settings adapted to TEMPO/GOES tiles) |

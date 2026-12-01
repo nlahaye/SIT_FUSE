@@ -15,7 +15,15 @@ head outputs, UQ resume), but the cross-arm jobs (stratify, conditional, pair, r
 their command lists the new arm.
 
 Arm kinds
-  production  production encoder, weights and head outputs (matchup head_outputs kept); no training / export
+  production  production encoder config (sensor model_yaml). Default: weights and head outputs reused (matchup
+              head_outputs kept; no training / export). With train: true (or a list of sensors) the production
+              config is retrained under the sweep's splits: the sensor model_yaml + defaults.model_overrides +
+              sensors.<s>.arm_overrides.<arm>, its own files_train (all dates, not only train_window) minus every
+              held day (train.exclude_splits +/- train.buffer_days) and thinned to the sensor cadence, written to
+              arms/<arm>/<s>/model.yaml; weights in out_dir.<s> (a path, or "config" = the model_yaml's out_dir;
+              default <weights_root>/<arm>/<sensor>); then head export and UQ like a retrained arm. The weights
+              directory must be new, empty or already owned by this sweep (.encoder_sweep_owner), so an existing
+              encoder, train_data.npy or encoder_scaler.pkl from other splits is never reused or overwritten.
   retrain     base model YAML (sensor model_yaml) deep-merged with defaults.model_overrides, the arm model_overrides,
               sensors.<s>.tiled_overrides (tiled arms) and sensors.<s>.arm_overrides.<arm>; data.delete_chans /
               number_channels are kept from the base YAML (plan stops if an override changes them, unless the arm
@@ -227,9 +235,29 @@ class Sweep:
     def kind(self, arm):
         return self.arms[arm].get("kind", "retrain")
 
+    def prod_train(self, arm, s):
+        """Production arm retrained in the sweep for sensor s (arms.<arm>.train: true | [sensors])."""
+        if self.kind(arm) != "production":
+            return False
+        t = self.arms[arm].get("train", False)
+        return s in t if isinstance(t, (list, tuple)) else bool(t)
+
+    def reuses_heads(self, arm, s):
+        """Production arm whose existing matchup head_outputs (and cluster ids) are kept."""
+        return self.kind(arm) == "production" and not self.prod_train(arm, s)
+
+    def weights_dir(self, arm, s):
+        if self.prod_train(arm, s):
+            o = (self.arms[arm].get("out_dir") or {}).get(s)
+            if o == "config":
+                o = (read(self.sensors[s]["model_yaml"]).get("output") or {}).get("out_dir")
+            if o:
+                return Path(str(o))
+        return self.weights_root / arm / s
+
     def model_yaml(self, arm, s):
         k = self.kind(arm)
-        if k == "production":
+        if k == "production" and not self.prod_train(arm, s):
             return self.sensors[s]["model_yaml"]
         if k == "external":
             return (self.arms[arm].get("model_yaml") or {})[s]
@@ -437,7 +465,7 @@ class Sweep:
             smp["groups"] = {r["key"]: smp["groups"].get(r["key"], season_group(r["date"])) for r in rows}
         if not y["data"]["files_train"]:
             raise ValueError(f"{arm}/{s}: no files_train in the train window outside held-out days")
-        wd = self.weights_root / arm / s
+        wd = self.weights_dir(arm, s)
         y.setdefault("output", {})["out_dir"] = str(wd) + "/"
         man = pd.DataFrame(rows).drop(columns=["file"])
         self.adir(arm, s).mkdir(parents=True, exist_ok=True)
@@ -450,6 +478,67 @@ class Sweep:
         self.report.append("      train days: " + ", ".join(f"{d}={n}" for (_, d), n in by.items())
                            + f" | sources {man.source.value_counts().to_dict()}")
         return write(self.adir(arm, s) / "model.yaml", y)
+
+    def prod_model(self, arm, s, held_dates):
+        """Production config retrained under the sweep's splits (see Arm kinds: production, train)."""
+        S, A = self.sensors[s], self.arms[arm]
+        base = read(S["model_yaml"])
+        y = merge(base, (self.reg.get("defaults") or {}).get("model_overrides"))
+        y = merge(y, (S.get("arm_overrides") or {}).get(arm))
+        self.check_channels(arm, s, base, y)
+        if "seed" in A:
+            y["seed"] = A["seed"]
+        fd = S["file_date"]
+        rows, seen, dropped = [], set(), {}
+        for f in base["data"].get("files_train") or []:
+            d, k = file_date(f, fd), os.path.basename(str(_first(f)))
+            if k in seen:
+                continue
+            seen.add(k)
+            if d is not None and d in held_dates:
+                dropped[d] = dropped.get(d, 0) + 1
+                continue
+            rows.append({"file": f, "key": k, "date": d, "event": self.event_of(d, self.train_events) if d else "",
+                         "source": "base"})
+        rows = self.thin_train(s, rows)
+        y["data"]["files_train"] = [r["file"] for r in rows]
+        if "files_val_scenes" in base["data"]:
+            tr = {r["key"] for r in rows}
+            y["data"]["files_val_scenes"] = [f for f in base["data"].get("files_val_scenes") or []
+                                             if file_date(f, fd) not in held_dates
+                                             and os.path.basename(str(_first(f))) not in tr]
+        smp = y["data"].get("sampling")
+        if isinstance(smp, dict) and isinstance(smp.get("groups"), dict):
+            smp["groups"] = {r["key"]: smp["groups"].get(r["key"], season_group(r["date"])) for r in rows if r["date"]}
+        if not y["data"]["files_train"]:
+            raise ValueError(f"{arm}/{s}: production files_train is empty after removing held-out days")
+        wd = self.weights_dir(arm, s)
+        self.claim_weights(arm, s, wd)
+        y.setdefault("output", {})["out_dir"] = str(wd).rstrip("/") + "/"
+        self.adir(arm, s).mkdir(parents=True, exist_ok=True)
+        man = pd.DataFrame(rows).drop(columns=["file"])
+        man.to_csv(self.adir(arm, s) / "train_files.csv", index=False)
+        n0 = len(base["data"].get("files_train") or [])
+        self.report.append(f"  {arm}/{s}: production config retrained ({y.get('encoder_type')}): files_train {n0} -> "
+                           f"{len(rows)}; removed on held-out days: "
+                           + (", ".join(f"{d}={n}" for d, n in sorted(dropped.items())) or "none") + f" -> {wd}")
+        return write(self.adir(arm, s) / "model.yaml", y)
+
+    def claim_weights(self, arm, s, wd):
+        """The retrained production weights directory must be new / empty or already owned by this sweep."""
+        own = wd / ".encoder_sweep_owner"
+        tag = f"{self.root}|{arm}|{s}"
+        if own.exists():
+            if own.read_text().strip() != tag:
+                raise ValueError(f"{arm}/{s}: {wd} is owned by another sweep/arm ({own.read_text().strip()})")
+            return
+        if wd.is_dir() and any(wd.iterdir()):
+            have = sorted(x.name for x in wd.iterdir())[:8]
+            raise ValueError(f"{arm}/{s}: {wd} already holds files ({', '.join(have)} ...); an encoder, "
+                             f"train_data.npy or encoder_scaler.pkl there was built with other splits and would be "
+                             f"reused. Move it aside or set arms.{arm}.out_dir.{s} to a new directory")
+        wd.mkdir(parents=True, exist_ok=True)
+        own.write_text(tag + "\n")
 
     def check_channels(self, arm, s, base, y):
         """data.delete_chans / number_channels / chan_dim must match the sensor base YAML (same input channels for
@@ -488,7 +577,7 @@ class Sweep:
         be = c.get("bootstrap_ensemble")
         if isinstance(be, dict) and be.get("models"):
             be["models"] = [m for m in be["models"] if m in models]
-        if self.kind(arm) != "production" and isinstance(c.get("invalid_clusters"), dict):
+        if not self.reuses_heads(arm, s) and isinstance(c.get("invalid_clusters"), dict):
             c["invalid_clusters"] = {k: ([] if isinstance(v, list) else v) for k, v in c["invalid_clusters"].items()}
         for k, v in (U.get("overrides") or {}).items():
             set_dotted(c, k, v)
@@ -570,7 +659,7 @@ class Sweep:
                     out = []
                     for r in recs:
                         r = dict(r)
-                        if kind != "production":
+                        if not self.reuses_heads(arm, s):
                             r["head_outputs"] = str(hd / head_name(r))
                             e = r.get("sit_fuse_input")
                             if e is not None and head_name(r) not in seen:
@@ -590,19 +679,19 @@ class Sweep:
                     check.append({"arm": arm, "sensor": s, "product": p,
                                   "run": f"{q(self.py)} -m {MOD}.plan_encoder_sweep check --candidates {q(cand)} "
                                          f"--out {q(final)} --splits {' '.join(need)}",
-                                  "need0": self.tok("heads", arm, s) if kind != "production" else "",
+                                  "need0": self.tok("heads", arm, s) if not self.reuses_heads(arm, s) else "",
                                   "prov0": self.tok("check", arm, s, p)})
-                if kind == "production":
+                if self.reuses_heads(arm, s):
                     continue
-                if kind == "retrain":
-                    my = self.arm_model(arm, s, held, win)
+                if kind == "retrain" or self.prod_train(arm, s):
+                    my = self.arm_model(arm, s, held, win) if kind == "retrain" else self.prod_model(arm, s, held)
                     i = sum(1 for k in enc_train if k["sensor"] == s)
                     prev = chains.get((s, i % slots), "")
                     cpus = int((R.get("train") or {}).get("cpus", 5))
                     steps = " && ".join(f"{q(self.py)} -m sit_fuse.train.{m} -y {q(my)} -n {cpus}" for m in (
                         "pretrain_encoder", "finetune_dc_mlp_head", "train_heirarchichal_deep_cluster"))
                     enc_train.append({"arm": arm, "sensor": s,
-                                      "run": f"mkdir -p {q(str(self.weights_root / arm / s))} && {cd}{meter} "
+                                      "run": f"mkdir -p {q(str(self.weights_dir(arm, s)))} && {cd}{meter} "
                                              f"--arm {arm}_{s} --stage train --tag {s} --gpus $LAUNCHER_GPUS -- "
                                              f"bash -c {q(cd + steps)}",
                                       "need0": prev, "need1": ready.get(s, ""), "prov0": self.tok("train", arm, s)})
