@@ -41,6 +41,37 @@ def _sf_yaml(path):
     return y
 
 
+def _use_trained_scaler(y):
+    """Dense (non-tiled) encoders with data.scale_data: load <out_dir>/encoder_scaler.pkl, check that it is fitted,
+    and make get_prediction_dataset use it. Older dataset_utils versions only load the saved scaler when the cached
+    train_data.npy / train_data.indices.npy are also in out_dir (otherwise a new, unfitted scaler is built and
+    scaler.transform raises NotFittedError on the first scene); patching dataset_utils.get_scaler for this process
+    returns the trained scaler in that branch too. Stops before any scene is read if the scaler is missing/unfitted."""
+    d = y.get("data") or {}
+    name = (y.get("scaler") or {}).get("name")
+    if d.get("tile") or not d.get("scale_data") or name in (None, "none", "None"):
+        return
+    from joblib import load
+    from sklearn.exceptions import NotFittedError
+    from sklearn.utils.validation import check_is_fitted
+    import sit_fuse.datasets.dataset_utils as du
+    od = Path(y["output"]["out_dir"])
+    f = od / "encoder_scaler.pkl"
+    if not f.is_file():
+        other = sorted(str(p.name) for p in od.glob("*scaler*")) if od.is_dir() else []
+        raise SystemExit(f"{f} not found: the encoder was trained with data.scale_data and scaler.name={name}, but its "
+                         f"fitted scaler is not in output.out_dir ({od}; scaler-like files there: {other or 'none'}). "
+                         f"Restore encoder_scaler.pkl from the training run (or point output.out_dir at it); a new "
+                         f"scaler cannot be fitted at prediction time.")
+    sc = load(f)
+    try:
+        check_is_fitted(sc)
+    except NotFittedError:
+        raise SystemExit(f"{f} holds an unfitted {type(sc).__name__}; restore the scaler saved by the training run")
+    du.get_scaler = lambda *_a, **_k: (sc, False)
+    LOG.info("using trained scaler %s (%s, %d features)", f, type(sc).__name__, int(getattr(sc, "n_features_in_", -1)))
+
+
 def _entries(matchup):
     """pair_id -> sit_fuse_input entry of the matchup records."""
     from sit_fuse.train.classifier_utils import load_yaml
@@ -53,12 +84,36 @@ def _entries(matchup):
     return out
 
 
+def _input_files(e):
+    """Flatten a sit_fuse_input entry (path, list of paths, or nested lists / dicts) to its file paths."""
+    if isinstance(e, (str, os.PathLike)):
+        return [str(e)]
+    if isinstance(e, dict):
+        return [f for v in e.values() for f in _input_files(v)]
+    if isinstance(e, (list, tuple)):
+        return [f for v in e for f in _input_files(v)]
+    return []
+
+
+def _unreadable(e):
+    """(path, reason) of the first input file that is missing or that GDAL cannot open, else None. Header-level
+    check only (cheap); decode errors inside the scene are caught around get_prediction_dataset."""
+    from osgeo import gdal
+    for f in _input_files(e):
+        if not os.path.isfile(f):
+            return f, "missing"
+        if os.path.splitext(f)[1].lower() in (".tif", ".tiff") and gdal.Open(f, gdal.GA_ReadOnly) is None:
+            return f, "GDAL cannot open (truncated / not a GeoTIFF)"
+    return None
+
+
 # ----------------------------------------------------------------------------- export
 def cmd_export(a):
     from sit_fuse.datasets.dataset_utils import get_prediction_dataset
     from sit_fuse.inference.generate_output import prep_model
     from sit_fuse.pipelines.habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
     sf_yaml = _sf_yaml(a.yaml)
+    _use_trained_scaler(sf_yaml)
     tiled = bool(sf_yaml["data"].get("tile", False))
     L = pd.read_parquet(Path(a.layers) / "layers.parquet", columns=["pair_id", "row", "col", "lat", "lon", "time"])
     if a.splits:
@@ -67,7 +122,7 @@ def cmd_export(a):
     entries = _entries(a.matchup)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    model, n_done = None, 0
+    model, n_done, skipped = None, 0, []
     scenes = sorted(L.pair_id.unique())
     if a.every > 1:
         scenes = scenes[::a.every]
@@ -79,7 +134,18 @@ def cmd_export(a):
         if a.max_per_scene and len(g) > a.max_per_scene:
             g = g.sample(a.max_per_scene, random_state=a.seed)
         want = pd.MultiIndex.from_arrays([g.row.to_numpy(), g.col.to_numpy()])
-        data = get_prediction_dataset(sf_yaml, entries[pid])[0]
+        bad = _unreadable(entries[pid])
+        if bad is not None:
+            LOG.warning("%s: scene %s skipped, input %s: %s", a.name, pid, bad[1], bad[0])
+            skipped.append({"pair_id": pid, "file": bad[0], "reason": bad[1]})
+            continue
+        try:
+            data = get_prediction_dataset(sf_yaml, entries[pid])[0]
+        except Exception as e:  # noqa: BLE001  (unreadable scene: keep going with the scenes that are available)
+            LOG.warning("%s: scene %s skipped, read failed: %s: %s", a.name, pid, type(e).__name__, e)
+            skipped.append({"pair_id": pid, "file": ";".join(_input_files(entries[pid])),
+                            "reason": f"{type(e).__name__}: {e}"[:300]})
+            continue
         if data is None or data.data_full is None:
             continue
         if model is None:
@@ -114,8 +180,12 @@ def cmd_export(a):
         n_done += 1
     with open(out / f"{a.name}.meta.json", "w") as fh:
         json.dump({"name": a.name, "model_yaml": a.yaml, "model_dir": sf_yaml["output"]["out_dir"], "tiled": tiled,
-                   "layers": a.layers, "n_scenes": len(scenes), "max_per_scene": a.max_per_scene}, fh, indent=1)
-    LOG.info("%s: %d new scenes", a.name, n_done)
+                   "layers": a.layers, "n_scenes": len(scenes), "max_per_scene": a.max_per_scene,
+                   "n_skipped": len(skipped)}, fh, indent=1)
+    if skipped:
+        pd.DataFrame(skipped).to_csv(out / f"{a.name}.skipped.csv", index=False)
+    LOG.info("%s: %d new scenes, %d skipped (unreadable input%s)", a.name, n_done, len(skipped),
+             f"; see {a.name}.skipped.csv" if skipped else "")
 
 
 def load_view(d, name):
@@ -223,6 +293,7 @@ def cmd_cost(a):
     from sit_fuse.pipelines.habs.hab_inference_pipeline import _device
     from sit_fuse.pipelines.habs.uq.hab_head_export import _embed
     sf_yaml = _sf_yaml(a.yaml)
+    _use_trained_scaler(sf_yaml)
     tiled = bool(sf_yaml["data"].get("tile", False))
     data = None
     for e in _entries(a.matchup).values():
