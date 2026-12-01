@@ -27,7 +27,8 @@ Arm kinds
   retrain     base model YAML (sensor model_yaml) deep-merged with defaults.model_overrides, the arm model_overrides,
               sensors.<s>.tiled_overrides (tiled arms) and sensors.<s>.arm_overrides.<arm>; data.delete_chans /
               number_channels are kept from the base YAML (plan stops if an override changes them, unless the arm
-              sets allow_channel_change: true); tiled arms then get number_channels = tile_size[2] (channels left
+              sets allow_channel_change: true); entries whose file is missing or that GDAL cannot open are left out
+              of files_train / files_test / files_val_scenes (arms/<arm>/<s>/unreadable_inputs.csv); tiled arms then get number_channels = tile_size[2] (channels left
               after delete_chans; ConvDBN reads it as its input channel count); files_train = train_window days (default: window) from
               train.sources (base files_train, matchup inputs, sensors.<s>.train_glob) minus every day that holds
               a train.exclude_splits scene (default holdout + calibration) in any product matchup of the sensor
@@ -107,6 +108,46 @@ _ISO = re.compile(r"(\d{8}T\d{6})")
 
 def _first(e):
     return e[0] if isinstance(e, (list, tuple)) and e else e
+
+
+def _entry_files(e):
+    """File paths of a files_train / sit_fuse_input entry (path, or nested lists / dicts of paths)."""
+    if isinstance(e, (str, os.PathLike)):
+        return [str(e)]
+    if isinstance(e, dict):
+        return [f for v in e.values() for f in _entry_files(v)]
+    if isinstance(e, (list, tuple)):
+        return [f for v in e for f in _entry_files(v)]
+    return []
+
+
+_READABLE = {}
+
+
+def unreadable(e):
+    """None if every file of the entry exists and opens, else the reason for the first bad file. GeoTIFFs are opened
+    with GDAL (header only, the same call read_gtiff_generic makes), so missing, empty, truncated-header or non-TIFF
+    files are caught at plan time instead of after hours of training data loading. Results are cached per path."""
+    for f in _entry_files(e):
+        if f not in _READABLE:
+            r = None
+            if not os.path.isfile(f):
+                r = "missing"
+            elif os.path.getsize(f) == 0:
+                r = "empty"
+            elif os.path.splitext(f)[1].lower() in (".tif", ".tiff"):
+                try:
+                    from osgeo import gdal
+                    if gdal.Open(f, gdal.GA_ReadOnly) is None:
+                        r = "GDAL cannot open"
+                except ImportError:
+                    pass
+                except Exception as x:  # noqa: BLE001  (gdal.UseExceptions() set elsewhere)
+                    r = f"GDAL cannot open: {x}"
+            _READABLE[f] = r
+        if _READABLE[f]:
+            return f"{f}: {_READABLE[f]}"
+    return None
 
 
 def rec_time(rec):
@@ -207,6 +248,7 @@ class Sweep:
         self.baseline = r.get("baseline_arm", "dbn_prod")
         self.state = Path(r.get("launcher", {}).get("state_dir") or self.root / "launch")
         self.report = []
+        self._bad = []                                    # unreadable inputs dropped for the current arm/sensor
 
     def ab(self, p):
         return str(p if os.path.isabs(str(p)) else (self.train_dir / p).resolve())
@@ -309,6 +351,10 @@ class Sweep:
             d = file_date(f, fd)
             k = os.path.basename(str(_first(f)))
             if d is None or d not in self.train_dates or d in held or k in seen:
+                return
+            bad = unreadable(f)
+            if bad:
+                self._bad.append({"list": "files_train", "source": src, "reason": bad})
                 return
             seen.add(k)
             rows.append({"file": f, "key": k, "date": d, "event": self.event_of(d, self.train_events), "source": src})
@@ -435,6 +481,29 @@ class Sweep:
             mod = "sit_fuse.preprocessing.data_pull.pull_tempo_rad_l1"
         return f"{q(self.py)} -m {mod} --start {day} --end {t1} " + " ".join(a for a in args if a)
 
+    def readable(self, name, files):
+        """files without the entries whose file is missing / unreadable (recorded for unreadable_inputs.csv)."""
+        out = []
+        for f in files or []:
+            bad = unreadable(f)
+            if bad:
+                self._bad.append({"list": name, "source": "base", "reason": bad})
+            else:
+                out.append(f)
+        return out
+
+    def report_unreadable(self, arm, s):
+        """arms/<arm>/<s>/unreadable_inputs.csv + one report line; the csv is removed when nothing was dropped."""
+        f = self.adir(arm, s) / "unreadable_inputs.csv"
+        if self._bad:
+            pd.DataFrame(self._bad).to_csv(f, index=False)
+            n = pd.Series([b["list"] for b in self._bad]).value_counts().to_dict()
+            self.report.append(f"  {arm}/{s}: WARNING {len(self._bad)} missing/unreadable input(s) left out {n} "
+                               f"(e.g. {self._bad[0]['reason']}); see {f}")
+        elif f.exists():
+            f.unlink()
+        self._bad = []
+
     def arm_model(self, arm, s, held_dates, win=None):
         S, A = self.sensors[s], self.arms[arm]
         base = read(S["model_yaml"])
@@ -453,16 +522,19 @@ class Sweep:
         if "seed" in A:
             y["seed"] = A["seed"]
         fd = S["file_date"]
+        self._bad = []
         rows = self.train_files(s, base, win or {}, held_dates)
         y["data"]["files_train"] = [r["file"] for r in rows]
-        y["data"]["files_test"] = [f for f in (base["data"].get("files_test") or []) if file_date(f, fd) in self.dates]
+        y["data"]["files_test"] = self.readable("files_test", [f for f in (base["data"].get("files_test") or [])
+                                                               if file_date(f, fd) in self.dates])
         if "files_holdout" in base["data"]:
             y["data"]["files_holdout"] = list(y["data"]["files_test"])
         if "files_val_scenes" in base["data"]:
             tr = {r["key"] for r in rows}
-            y["data"]["files_val_scenes"] = [f for f in base["data"].get("files_val_scenes") or []
-                                             if file_date(f, fd) in self.train_dates and file_date(f, fd) not in held_dates
-                                             and os.path.basename(str(_first(f))) not in tr]
+            y["data"]["files_val_scenes"] = self.readable("files_val_scenes", [
+                f for f in base["data"].get("files_val_scenes") or []
+                if file_date(f, fd) in self.train_dates and file_date(f, fd) not in held_dates
+                and os.path.basename(str(_first(f))) not in tr])
         smp = y["data"].get("sampling")
         if isinstance(smp, dict) and isinstance(smp.get("groups"), dict):
             smp["groups"] = {r["key"]: smp["groups"].get(r["key"], season_group(r["date"])) for r in rows}
@@ -473,6 +545,7 @@ class Sweep:
         man = pd.DataFrame(rows).drop(columns=["file"])
         self.adir(arm, s).mkdir(parents=True, exist_ok=True)
         man.to_csv(self.adir(arm, s) / "train_files.csv", index=False)
+        self.report_unreadable(arm, s)
         by = man.groupby(["event", "date"]).size()
         ch = (int(y["data"]["tile_size"][2]) if tiled
               else int(y["data"].get("number_channels", 0)) - len(y["data"].get("delete_chans") or []))
@@ -494,6 +567,7 @@ class Sweep:
             y["seed"] = A["seed"]
         fd = S["file_date"]
         rows, seen, dropped = [], set(), {}
+        self._bad = []
         for f in base["data"].get("files_train") or []:
             d, k = file_date(f, fd), os.path.basename(str(_first(f)))
             if k in seen:
@@ -502,15 +576,19 @@ class Sweep:
             if d is not None and d in held_dates:
                 dropped[d] = dropped.get(d, 0) + 1
                 continue
+            bad = unreadable(f)
+            if bad:
+                self._bad.append({"list": "files_train", "source": "base", "reason": bad})
+                continue
             rows.append({"file": f, "key": k, "date": d, "event": self.event_of(d, self.train_events) if d else "",
                          "source": "base"})
         rows = self.thin_train(s, rows)
         y["data"]["files_train"] = [r["file"] for r in rows]
         if "files_val_scenes" in base["data"]:
             tr = {r["key"] for r in rows}
-            y["data"]["files_val_scenes"] = [f for f in base["data"].get("files_val_scenes") or []
-                                             if file_date(f, fd) not in held_dates
-                                             and os.path.basename(str(_first(f))) not in tr]
+            y["data"]["files_val_scenes"] = self.readable("files_val_scenes", [
+                f for f in base["data"].get("files_val_scenes") or []
+                if file_date(f, fd) not in held_dates and os.path.basename(str(_first(f))) not in tr])
         smp = y["data"].get("sampling")
         if isinstance(smp, dict) and isinstance(smp.get("groups"), dict):
             smp["groups"] = {r["key"]: smp["groups"].get(r["key"], season_group(r["date"])) for r in rows if r["date"]}
@@ -522,6 +600,7 @@ class Sweep:
         self.adir(arm, s).mkdir(parents=True, exist_ok=True)
         man = pd.DataFrame(rows).drop(columns=["file"])
         man.to_csv(self.adir(arm, s) / "train_files.csv", index=False)
+        self.report_unreadable(arm, s)
         n0 = len(base["data"].get("files_train") or [])
         self.report.append(f"  {arm}/{s}: production config retrained ({y.get('encoder_type')}): files_train {n0} -> "
                            f"{len(rows)}; removed on held-out days: "
@@ -637,9 +716,10 @@ class Sweep:
 
         enc_train, enc_smoke, enc_heads, check = [], [], [], []
         pulls, refresh, ready, pcpus = [], [], {}, 1
-        chains = {}
+        chains, n_bad, pend_by = {}, {}, {}
         for s, S in self.sensors.items():
             held = self.held_dates(s, win)
+            pend = pend_by[s] = set()                     # days still to be pulled: their files may not exist yet
             self.report.append(f"  {s}: days kept out of encoder training ({len(held)}): {', '.join(sorted(held))}")
             D = self.pull_spec(s)
             if D:
@@ -649,6 +729,7 @@ class Sweep:
                     have, need = self.day_on_disk(s, day)
                     if have < need:
                         todo.append((day, have, need))
+                pend |= {d for d, _, _ in todo}
                 self.report.append(f"  {s}: data_pull ({D.get('puller', 'goes')}): {len(self.pull_days(s, held))} day(s) "
                                    f"checked in {D['archive_dir']}, {len(todo)} to pull: "
                                    + (", ".join(f"{d} ({h}/{n})" for d, h, n in todo) or "none"))
@@ -680,7 +761,10 @@ class Sweep:
                             e = r.get("sit_fuse_input")
                             if e is not None and head_name(r) not in seen:
                                 seen.add(head_name(r))
-                                entries.append(e)
+                                if unreadable(e) and rec_date(r) not in pend:   # no head output -> `check` drops it
+                                    n_bad[(arm, s)] = n_bad.get((arm, s), 0) + 1
+                                else:
+                                    entries.append(e)
                         out.append(r)
                     cand = write(self.pdir(arm, s, p) / "matchups.candidates.yaml", dict(doc, matchups=out))
                     final = str(self.pdir(arm, s, p) / "matchups.yaml")
@@ -721,7 +805,8 @@ class Sweep:
                 recs0 = win[(s, p0)][2]
                 pick = []
                 for sp in SPLITS:
-                    r = next((r for r in recs0 if r.get("classifier_split") == sp and r.get("sit_fuse_input")), None)
+                    r = next((r for r in recs0 if r.get("classifier_split") == sp and r.get("sit_fuse_input")
+                              and (rec_date(r) in pend or not unreadable(r["sit_fuse_input"]))), None)
                     if r is not None:
                         pick.append(r["sit_fuse_input"])
                 smk = self.export_cfg(arm, s, pick, self.adir(arm, s) / "heads_smoke",
@@ -729,6 +814,9 @@ class Sweep:
                 enc_smoke.append({"arm": arm, "sensor": s, "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep "
                                   f"export-shard --cfg {q(smk)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
                                   "need0": after_tok, "prov0": self.tok("smoke", arm, s)})
+                if n_bad.get((arm, s)):
+                    self.report.append(f"  {arm}/{s}: {n_bad[(arm, s)]} matchup scene(s) with a missing/unreadable "
+                                       f"sit_fuse_input left out of head export (dropped by `check`)")
                 n = int(E.get("files_per_shard", 24))
                 for k in range(0, len(entries), n):
                     cfgp = self.export_cfg(arm, s, entries[k:k + n], hd, self.adir(arm, s) / f"export_{k // n:03d}.yaml")
@@ -860,7 +948,8 @@ class Sweep:
                                          f"--matchup {q(fin)} --name {arm}_{s} --out {q(str(self.root / 'resources' / 'flops'))}",
                                   "need0": self.tok("check", arm, s, p)})
                     bscenes = [r["sit_fuse_input"] for r in win[(s, p)][2]
-                               if r.get("classifier_split") == "holdout" and r.get("sit_fuse_input")]
+                               if r.get("classifier_split") == "holdout" and r.get("sit_fuse_input")
+                               and (rec_date(r) in pend_by.get(s, set()) or not unreadable(r["sit_fuse_input"]))]
                     nb = int((R.get("bench") or {}).get("n_scenes", 6))
                     bscenes = bscenes[::max(1, len(bscenes) // nb)][:nb] if bscenes else []
                     if bscenes and (R.get("bench") or {}).get("enabled", True):
