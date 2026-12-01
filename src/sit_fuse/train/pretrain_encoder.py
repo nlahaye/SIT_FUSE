@@ -471,8 +471,13 @@ def run_pretraining(yml_conf):
     # encoder.overwrite_model is true. Checkpoints alone are not used (DBN / Lightning write them per layer / epoch).
     done = _pretrain_done_path(yml_conf)
     if os.path.exists(done) and not yml_conf["encoder"].get("overwrite_model", False):
-        print(f"run_pretraining: {done} exists, encoder pretraining skipped (encoder.overwrite_model: true to redo)")
-        return
+        missing = _missing_encoder_artifact(yml_conf, os.path.dirname(done))
+        if missing is None:
+            print(f"run_pretraining: {done} exists, encoder pretraining skipped (encoder.overwrite_model: true to redo)")
+            return
+        # marker without weights (deleted / moved checkpoint): retrain instead of failing in run_tuning
+        print(f"run_pretraining: {done} exists but {missing} is missing; re-running encoder pretraining")
+        os.remove(done)
 
     num_loader_workers = int(yml_conf["data"]["num_loader_workers"])
     val_percent = float(yml_conf["data"]["val_percent"])
@@ -499,6 +504,25 @@ def run_pretraining(yml_conf):
     os.makedirs(os.path.dirname(done), exist_ok=True)
     with open(done, "w") as f:
         f.write(f"{yml_conf.get('encoder_type', 'none')}\n")
+
+
+# encoder file run_tuning loads from <encoder_dir> (finetune_dc_mlp_head.dc_*), by encoder_type
+def _encoder_artifact(encoder_type):
+    et = str(encoder_type or "")
+    if et == "rtdbn":
+        return "rtdbn.ckpt"
+    if "dbn" in et:
+        return "dbn.ckpt"
+    return {"pca": "pca.pkl", "byol": "byol.ckpt", "ijepa": "encoder.ckpt", "mae": "encoder.ckpt"}.get(et)
+
+
+def _missing_encoder_artifact(yml_conf, encoder_dir):
+    """Path of the expected encoder file if it is absent, else None (unknown encoder types: None)."""
+    name = _encoder_artifact(yml_conf.get("encoder_type"))
+    if name is None:
+        return None
+    path = os.path.join(encoder_dir, name)
+    return None if os.path.exists(path) else path
 
 
 def _pretrain_done_path(yml_conf):
