@@ -67,6 +67,11 @@ sensors:
       fire: {uq_config: goes18/g18_uq_config_fire.yaml}
     tiled_overrides: {}
     arm_overrides: {}
+    # Sequence arms (rtdbn): previous scans = same satellite, nearest start time, in the current file's directory.
+    temporal_stack:
+      time_regex: "^OR_ABI-L1b-RadC-M\\dC01_(?P<sat>G\\d{2})_s(?P<time>\\d{13})\\d_e\\d{14}_c\\d{14}\\.tif$"
+      time_format: "%Y%j%H%M%S"
+      neighbor_glob: "OR_ABI-L1b-RadC-M*C01_G18_s*.tif"
     # Training scenes: every GOES-18 CONUS scene on the train days, not only the matchup scenes. All three sources
     # are thinned together to one scene per 30 min (matchup scene first, then base, then glob).
     train_sources: [base, matchups, glob]
@@ -114,7 +119,14 @@ sensors:
     train_glob:
       glob: /data/nlahaye/remoteSensing/RAD_L1_V04/TEMPO_RAD_L1_V04_*.tif
       regex: "^TEMPO_RAD_L1_V04_\\d{8}T\\d{6}Z_S\\d{3}G\\d{2}\\.tif$"
-    arm_overrides: {}
+    arm_overrides:
+      # 4 scans x (1778 + 1) x 9 = 64,044 values per row (256 kB): 100k rows = 26 GB of training data
+      rtdbn: {encoder: {subset_training: 100000}}
+    # Sequence arms (rtdbn): previous scans = same granule number (same footprint), nearest scan time.
+    temporal_stack:
+      time_regex: "^TEMPO_RAD_L1_(?P<ver>V\\d+)_(?P<time>\\d{8}T\\d{6})Z_S\\d{3}G(?P<granule>\\d{2})\\.tif$"
+      time_format: "%Y%m%dT%H%M%S"
+      neighbor_glob: "TEMPO_RAD_L1_V04_*.tif"
     # TEMPO L1 is already on disk: no pull jobs. If enabled, only train days without any base GeoTIFF get a job,
     # and pull_tempo_rad_l1.py skips any granule with a GeoTIFF (no search for days that have one, no login).
     data_pull:
@@ -247,7 +259,37 @@ arms:
           batch_size: 64
           epochs: 20
       cluster: {feature_maps: [1, 3, 5, 7]}
-  rtdbn: {kind: retrain, enabled: false, model_overrides: {}}    # placeholder: fill from the HAB rtdbn arm
+  # Recurrent temporal DBN, HAB rtdbn architecture (one variance-gaussian RT-RBM layer, 64 hidden, 1 Gibbs step,
+  # lr 1e-3, sigma warm-up 15 epochs, 30 epochs, batch 1024, embedding = mean of the hidden states) on the DBN input
+  # (pixel + 3x3 window) of the current scan and the scans 1, 2 and 3 h earlier of the same footprint (TEMPO granule /
+  # GOES-18 CONUS), same 3 h span for both sensors. Per scan: the channels the DBN uses + steps-since-observation.
+  # Missing scans are carried forward / back-filled; pixels without a current-scan observation are fill, so the
+  # valid support (and the evaluation pixels) are the DBN's. (HAB uses >= 3 of 8 valid days; here min_valid_steps 1
+  # keeps the first scan of a day and scans after gaps, with the age channel recording the missing history.) Scans on held-out days are never used as history of a
+  # scene on another day. The planner fills data.reader_kwargs, number_channels, rtdbn.n_visible / seq_len.
+  rtdbn:
+    kind: retrain
+    temporal: {steps: 4, step_minutes: 60, tolerance_minutes: 20, min_valid_steps: 1, require_current: true, add_age: true}
+    model_overrides:
+      encoder_type: rtdbn
+      data: {tile: false, pixel_padding: 1, reader_type: temporal_stack}
+      rtdbn:
+        model_type: [variance_gaussian]
+        n_hidden: [64]
+        gibbs_steps: [1]
+        temp: [1.0]
+        embedding: mean
+        warmup_epochs: 15
+      encoder:
+        tiled: false
+        training:
+          learning_rate: [0.001]
+          momentum: [0.0]
+          weight_decay: [0.0]
+          nesterov_accel: [false]
+          batch_size: 1024
+          epochs: [30]
+          precision: '32'
   # example external encoder (already trained with SIT-FUSE):
   # gfm_x: {kind: external, model_yaml: {goes: /path/goes_gfm_x.yaml, tempo: /path/tempo_gfm_x.yaml}}
 

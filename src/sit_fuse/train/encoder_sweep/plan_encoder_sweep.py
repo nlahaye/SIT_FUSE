@@ -37,6 +37,11 @@ Arm kinds
               train_heirarchichal_deep_cluster under the run_ledger meter
   external    an already trained SIT-FUSE model YAML (model_yaml per sensor); head export only
 
+Sequence arms (retrain with model_overrides.data.reader_type: temporal_stack, e.g. rtdbn): the input is the current
+scan plus the previous scans of the same footprint (arms.<arm>.temporal, sensors.<s>.temporal_stack); the planner
+wraps the base reader, moves delete_chans into the reader and sets number_channels / chan_dim / valid range and
+rtdbn.n_visible / seq_len from the stacked input (see Sweep.set_temporal). Scans of held-out days are never history.
+
 window.events.<e>.products (optional) limits an event to some products (e.g. a fire-only event).
 analysis.embed.products lists the products with Rep_Taxonomy views (smoke keeps the old file names; other products
 get a _<product> suffix on embeddings/, bundles/ and the paired-view keys).
@@ -519,6 +524,8 @@ class Sweep:
         self.check_channels(arm, s, base, y)
         if tiled:
             self.set_tiled_channels(arm, s, y)
+        if (y.get("data") or {}).get("reader_type") == "temporal_stack":
+            self.set_temporal(arm, s, base, y, held_dates)
         if "seed" in A:
             y["seed"] = A["seed"]
         fd = S["file_date"]
@@ -634,6 +641,58 @@ class Sweep:
             raise ValueError(f"{arm}/{s}: data.tile_size[2]={d['tile_size'][2]} but number_channels - "
                              f"len(delete_chans) = {ch}; set allow_channel_change: true to keep it")
         d["number_channels"] = int(d["tile_size"][2])
+
+    def set_temporal(self, arm, s, base, y, held_dates):
+        """Sequence arms (data.reader_type temporal_stack, e.g. rtdbn): the current scan plus the previous scans of the
+        same footprint, built from the base YAML reader. arms.<arm>.temporal (steps, step_minutes, tolerance_minutes,
+        min_valid_steps, require_current, add_age) + sensors.<s>.temporal_stack (time_regex with a named group
+        'time' and footprint groups, time_format, neighbor_glob, neighbor_dirs; the train_glob folder is added) ->
+        data.reader_kwargs. delete_chans move into the
+        reader (applied per scan), number_channels = steps * (channels used + age), chan_dim 0, valid_min / valid_max
+        widened to keep the age channel (the base range goes to reader_kwargs.valid_range), rtdbn.n_visible /
+        seq_len from the stacked input. Scans of held-out days are never neighbours of a scene on another day."""
+        S, A = self.sensors[s], self.arms[arm]
+        T, ST = dict(A.get("temporal") or {}), dict(S.get("temporal_stack") or {})
+        if not ST.get("time_regex") or not ST.get("time_format"):
+            raise ValueError(f"{arm}/{s}: sensors.{s}.temporal_stack needs time_regex and time_format")
+        bd, d = base.get("data") or {}, y["data"]
+        if bd.get("transform_chans"):
+            raise ValueError(f"{arm}/{s}: temporal_stack with data.transform_chans is not supported")
+        L, step = int(T.get("steps", 4)), float(T.get("step_minutes", 60))
+        add_age = bool(T.get("add_age", True))
+        dele = list(bd.get("delete_chans") or [])
+        B = int(bd.get("number_channels", 0)) - len(dele)
+        C = B + (1 if add_age else 0)
+        vmin, vmax = bd.get("valid_min", -30000.0), bd.get("valid_max", 64000000.0)
+        rk = dict(bd.get("reader_kwargs") or {})
+        rk.update({k: v for k, v in (d.get("reader_kwargs") or {}).items() if k != "base_reader"})
+        rk.update({
+            "base_reader": bd.get("reader_type"), "temporal_steps": L, "temporal_days": L, "step_minutes": step,
+            "tolerance_minutes": float(T.get("tolerance_minutes", step / 3.0)),
+            "min_valid_steps": int(T.get("min_valid_steps", 2)), "require_current": bool(T.get("require_current", True)),
+            "add_age": add_age, "time_regex": ST["time_regex"], "time_format": ST["time_format"],
+            "delete_chans": dele, "base_chan_dim": int(bd.get("chan_dim", 0) or 0),
+            "valid_range": [vmin, vmax], "exclude_dates": sorted(held_dates)})
+        if ST.get("neighbor_glob"):
+            rk["neighbor_glob"] = ST["neighbor_glob"]
+        nd = list(ST.get("neighbor_dirs") or [])
+        if (S.get("train_glob") or {}).get("glob"):
+            nd.append(os.path.dirname(S["train_glob"]["glob"]))
+        if nd:
+            rk["neighbor_dirs"] = list(dict.fromkeys(nd))
+        if not rk["base_reader"] or rk["base_reader"] == "temporal_stack":
+            raise ValueError(f"{arm}/{s}: base YAML data.reader_type must be a single-scene reader")
+        d.update({"reader_type": "temporal_stack", "reader_kwargs": rk, "delete_chans": [], "chan_dim": 0,
+                  "number_channels": L * C, "valid_min": min(float(vmin), 0.0), "valid_max": max(float(vmax), float(L))})
+        p = d["pixel_padding"] = int(d.get("pixel_padding", 1))
+        if y.get("encoder_type") == "rtdbn":
+            r = y.setdefault("rtdbn", {})
+            r["n_visible"], r["seq_len"] = C * (2 * p + 1) ** 2, L
+        self.report.append(f"  {arm}/{s}: temporal_stack {L} x {step:g} min scans (tol "
+                           f"{rk['tolerance_minutes']:g} min, min_valid {rk['min_valid_steps']}), {B} channels + "
+                           f"{'age' if add_age else 'no age'} per scan, pixel_padding {p} -> {L * C} stacked channels"
+                           + (f", rtdbn n_visible {y['rtdbn']['n_visible']}" if y.get("encoder_type") == "rtdbn" else "")
+                           + f"; {len(held_dates)} held day(s) excluded as neighbours")
 
     def check_channels(self, arm, s, base, y):
         """data.delete_chans / number_channels / chan_dim must match the sensor base YAML (same input channels for
