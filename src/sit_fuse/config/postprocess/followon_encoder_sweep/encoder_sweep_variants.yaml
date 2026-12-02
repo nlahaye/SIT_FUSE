@@ -8,6 +8,8 @@
 # Folds: 2023 and 2025, both outside the encoder training window (2024-03-05..2024-10-23); every day of the year is
 # test, +-14-day buffer excluded (roles from year_holdout roles on the production date_roles.csv).
 # In-situ reference: production combined_augmented table (base YAML).
+# cDA: direct cellular-DA stream (uq.species.cDA of the base YAML); the derived cDA (pDA / PN heads) is built
+# from the pDA and Pseudo_nitzschia_total predictions by hab_cda_derived in the launch plan.
 base_yaml: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/postprocess/hab_reflectance_geotiff_gen_s_ca_2023_2026_full_CA.yaml
 out_root: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep
 common:
@@ -16,6 +18,7 @@ common:
   - Pseudo_nitzschia_delicatissima_group
   - Pseudo_nitzschia_total
   - pDA
+  - cDA
 variants:
   dbn_prod_rep_y2023:
     sensors:
