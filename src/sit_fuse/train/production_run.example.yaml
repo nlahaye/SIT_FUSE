@@ -77,6 +77,6 @@ animation:                                # optional: overlay animations after t
   formats: [mp4, gif]
   basemap: {enabled: true}
   observations:
-    tempo_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .RGB.tif}          # EDIT
-    tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .UV_RGB.tif}    # EDIT
+    tempo_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .RGB.tif}          # EDIT
+    tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .UV_RGB.tif}    # EDIT
     goes: {}                              # dir / pattern default to sensors.goes; add kappa0_from: <L1b NetCDF dir>

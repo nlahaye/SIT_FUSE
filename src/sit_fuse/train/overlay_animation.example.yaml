@@ -20,11 +20,11 @@ frames:
   tempo_day_shift_hours: -6      # TEMPO observing day (scan ids S001.. reset each day)
 
 observations:                    # omit any of them
-  tempo_rgb:    {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .RGB.tif}       # stretch: auto | percentile | [lo, hi]
+  tempo_rgb:    {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .RGB.tif}       # stretch: auto | percentile | [lo, hi]
   # stretch auto = 1-99 percentile per band for float RGBs, 0..255 for uint8; percentile forces it for uint8 too
   # valid_min / valid_max: float RGBs default 1e-30 / 1e20 (<= 0 and fill are no data); null disables
   # enhance: {method: hist, strength: 0.5, sharpen: 0.5}  # per-observation override of rgb_enhance
-  tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .UV_RGB.tif}
+  tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .UV_RGB.tif}
   goes:
     dir: /data/nlahaye/remoteSensing/GOES18_ABI_16band
     pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.tif"
