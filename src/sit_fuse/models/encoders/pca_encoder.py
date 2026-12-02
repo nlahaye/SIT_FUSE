@@ -1,23 +1,95 @@
 
+import numpy as np
+import torch
 import torch.nn as nn
 
+import sklearn
 from sklearn.decomposition import PCA
+
+
+# LAPACK (via scipy) indexes with 32-bit ints: a full SVD of X fails once X.size exceeds this.
+LAPACK_MAX_ELEMENTS = np.iinfo(np.int32).max
+# covariance_eigh builds an n_features x n_features matrix; above this, use randomized SVD.
+COV_EIGH_MAX_FEATURES = 30000
+
+
+def _sklearn_has_covariance_eigh():
+    major, minor = (int(v) for v in sklearn.__version__.split(".")[:2])
+    return (major, minor) >= (1, 5)
+
+
+def choose_svd_solver(n_samples, n_features, requested="auto"):
+    """'full' while LAPACK can index X; otherwise covariance_eigh (exact, same result,
+    n_features^2 memory) or randomized SVD for very wide inputs."""
+    if requested not in (None, "auto"):
+        return requested
+    if n_samples * n_features < LAPACK_MAX_ELEMENTS:
+        return "full"
+    if n_features <= COV_EIGH_MAX_FEATURES and _sklearn_has_covariance_eigh():
+        return "covariance_eigh"
+    return "randomized"
+
+
+def _truncate_to_variance(pca, target):
+    """Keep the leading components whose cumulative explained-variance ratio reaches target
+    (randomized SVD needs an integer n_components, so 0.99 is applied afterwards)."""
+    k = int(np.searchsorted(np.cumsum(pca.explained_variance_ratio_), target) + 1)
+    k = min(k, pca.components_.shape[0])
+    for attr in ("components_", "explained_variance_", "explained_variance_ratio_", "singular_values_"):
+        setattr(pca, attr, getattr(pca, attr)[:k])
+    pca.n_components_ = k
+    pca.n_components = k
+    return pca
 
 
 class PCAEncoder(nn.Module):
     #I dont allow for variation of n_clusters in each prototype, as SWAV does
-    def __init__(self):
+    def __init__(self, n_components=0.99, svd_solver='full', random_state=None):
         super(PCAEncoder, self).__init__()
- 
-        self.pca = PCA(n_components=0.99, svd_solver = 'full')
+
+        self.n_components = n_components
+        self.random_state = random_state
+        self.pca = PCA(n_components=n_components, svd_solver = svd_solver)
+
+
+    def fit(self, x, svd_solver="auto", max_components=1024):
+        """Fit self.pca, picking a solver that does not overflow LAPACK on large inputs.
+        The fitted object is a plain sklearn PCA, so pca.pkl loading is unchanged."""
+        if isinstance(x, torch.Tensor):
+            x = x.detach().cpu().numpy()
+        x = np.asarray(x)
+        x = x.reshape(x.shape[0], -1)
+        n_samples, n_features = x.shape
+        solver = choose_svd_solver(n_samples, n_features, svd_solver)
+
+        n_comp = self.n_components
+        frac = isinstance(n_comp, float) and 0 < n_comp < 1
+        if solver == "randomized" and frac:
+            n_comp = int(min(max_components, n_samples, n_features))
+        if solver == "full" and n_samples * n_features >= LAPACK_MAX_ELEMENTS:
+            # explicit 'full' on an oversized matrix: fit on the largest row subset LAPACK can index
+            rows = LAPACK_MAX_ELEMENTS // n_features - 1
+            rng = np.random.default_rng(self.random_state)
+            x = x[np.sort(rng.choice(n_samples, rows, replace=False))]
+            print(f"PCAEncoder: svd_solver='full' on {n_samples}x{n_features} exceeds LAPACK limits; "
+                  f"fitting on {rows} random rows", flush=True)
+
+        print(f"PCAEncoder: fitting {x.shape[0]}x{n_features} ({x.dtype}) with svd_solver='{solver}', "
+              f"n_components={n_comp}", flush=True)
+        self.pca = PCA(n_components=n_comp, svd_solver=solver, random_state=self.random_state)
+        self.pca.fit(x)
+        if solver == "randomized" and frac:
+            _truncate_to_variance(self.pca, self.n_components)
+        print(f"PCAEncoder: kept {self.pca.n_components_} components, explained variance "
+              f"{float(np.sum(self.pca.explained_variance_ratio_)):.4f}", flush=True)
+        return self
 
 
     def get_output_shape(self, image_dim):
-        return (image_dim[0], self.pca.vccomponents_.shape[0])
+        return (image_dim[0], self.pca.components_.shape[0])
 
 
 
     def forward(self, x):
         return self.pca.transform(x)
-
 
