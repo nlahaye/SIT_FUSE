@@ -145,11 +145,23 @@ arms:
   dbn_prod: {kind: production}
   dbn_win: {kind: retrain, seed: 0, model_overrides: {}}         # same DBN, window data: fair baseline
   dbn_seed1: {kind: retrain, seed: 1, model_overrides: {}}       # dbn_seed1 vs dbn_win = retraining floor
-  pca:
+  # Linear baselines: whitened PCA (unit-variance components, so the head's LayerNorm does not reduce the input to
+  # PC1) at two fixed widths, same 2M-pixel subset, seed and heads as the other arms. pca_k16 = compact linear
+  # code; pca_k128 = near-full linear rotation (GOES 3x3x16 = 144 inputs, TEMPO 1778).
+  pca_k16:
     kind: retrain
+    seed: 0
     model_overrides:
       encoder_type: pca
       encoder: {subset_training: 2000000}
+      pca: {n_components: 16, whiten: true, svd_solver: auto, random_state: 0}
+  pca_k128:
+    kind: retrain
+    seed: 0
+    model_overrides:
+      encoder_type: pca
+      encoder: {subset_training: 2000000}
+      pca: {n_components: 128, whiten: true, svd_solver: auto, random_state: 0}
   conv_dbn:
     kind: retrain
     model_overrides:

@@ -128,7 +128,7 @@ def dc_PCA(yml_conf, dataset, conv=False):
 
     num_classes = yml_conf["cluster"]["num_classes"]
 
-    finetune_encoder = yml_conf["cluster"]["training"]["finetune_encoder"]
+    finetune_encoder = yml_conf["cluster"]["training"].get("finetune_encoder", False)  # frozen encoder by default (as HAB)
 
     ckpt_path = os.path.join(encoder_dir, "pca.pkl")
     lr = yml_conf["cluster"]["training"]["learning_rate"]
@@ -324,7 +324,7 @@ def dc_Clay(yml_conf, dataset):
 
     num_classes = yml_conf["cluster"]["num_classes"]
 
-    finetune_encoder = yml_conf["cluster"]["training"]["finetune_encoder"]
+    finetune_encoder = yml_conf["cluster"]["training"].get("finetune_encoder", False)  # frozen encoder by default (as HAB)
 
     ckpt_path = os.path.join(encoder_dir, "clay-v1-base.ckpt")
 
@@ -407,7 +407,7 @@ def dc_MAE(yml_conf, dataset):
 
     num_classes = yml_conf["cluster"]["num_classes"]
 
-    finetune_encoder = yml_conf["cluster"]["training"]["finetune_encoder"]
+    finetune_encoder = yml_conf["cluster"]["training"].get("finetune_encoder", False)  # frozen encoder by default (as HAB)
 
     ckpt_path = os.path.join(encoder_dir, "encoder.ckpt")
     lr = yml_conf["cluster"]["training"]["learning_rate"]
@@ -487,7 +487,7 @@ def dc_IJEPA(yml_conf, dataset):
 
     num_classes = yml_conf["cluster"]["num_classes"]
 
-    finetune_encoder = yml_conf["cluster"]["training"]["finetune_encoder"]
+    finetune_encoder = yml_conf["cluster"]["training"].get("finetune_encoder", False)  # frozen encoder by default (as HAB)
 
     ckpt_path = os.path.join(encoder_dir, "encoder.ckpt")
     lr = yml_conf["cluster"]["training"]["learning_rate"]

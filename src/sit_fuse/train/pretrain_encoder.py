@@ -169,10 +169,12 @@ def pretrain_PCA(yml_conf, dataset):
     dataset.setup()
 
     # optional `pca:` block: n_components (default 0.99), svd_solver (auto|full|covariance_eigh|randomized),
-    # max_components (randomized cap before the variance cut), random_state
+    # max_components (randomized cap before the variance cut), random_state, whiten (unit-variance components)
+    # n_components: fraction (variance kept), integer (fixed count, capped at the input width) or null (all)
     pca_conf = yml_conf.get("pca", None) or {}
     pca = PCAEncoder(n_components=pca_conf.get("n_components", 0.99),
-                     random_state=pca_conf.get("random_state", 42))
+                     random_state=pca_conf.get("random_state", 42),
+                     whiten=bool(pca_conf.get("whiten", False)))
     pca.fit(dataset.train_dataset.data, svd_solver=pca_conf.get("svd_solver", "auto"),
             max_components=int(pca_conf.get("max_components", 1024)))
 
