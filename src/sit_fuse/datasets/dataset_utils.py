@@ -23,7 +23,7 @@ from joblib import dump, load
 
 #Data
 from sit_fuse.datasets.sf_dataset import SFDataset
-from sit_fuse.datasets.sf_dataset_conv import SFDatasetConv
+from sit_fuse.datasets.sf_dataset_conv import SFDatasetConv, save_conv_train_cache
 from sit_fuse.utils import get_read_func, get_scaler
 
 
@@ -149,6 +149,10 @@ def get_train_dataset_sf(yml_conf):
                  valid_min=valid_min, valid_max=valid_max, fill_value =fill, chan_dim = chan_dim, transform_chans=transform_chans, \
                  transform_values=transform_values, transform=None, tile=tiled, tile_size=tile_size, tile_step=tile_step,
                  subset_training = subset_training, min_valid_fraction=yml_conf["data"].get("min_valid_fraction", 0.5))
+            # cache the sampled, normalized tiles: the cluster-head and hierarchical stages (and reruns) reuse
+            # them instead of re-reading and re-tiling every training scene
+            save_conv_train_cache(out_dir, data)
+            print("get_train_dataset_sf: cached tiled training sample in", out_dir, flush=True)
         else:
            transform = None
            if os.path.exists(os.path.join(out_dir, "encoder_data_transform.ckpt")):

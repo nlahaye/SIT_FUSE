@@ -103,185 +103,199 @@ class SFDatasetConv(SFDataset):
 
         self.__loaddata__()
 
+    def _read_scene(self, i):
+        """Read and preprocess one entry (fill / valid-range / transform channels, channels first).
+        Returns (scene, [row_offset, col_offset], strat) or None when the entry cannot be read."""
+        # Entries may be reader prefixes (e.g. <dir>/SNPP_VIIRS.20240305.L3m.DAY., completed into band files
+        # by the reader) or lists of them, not existing paths: read them as SFDataset does and skip
+        # entries the reader cannot open.
+        print(self.filenames[i])
+        strat_data = None
+        try:
+            dat = self.read_func(self.filenames[i], **self.read_func_kwargs)
+        except (FileNotFoundError, OSError) as e:
+            print("SKIPPING unreadable entry", self.filenames[i], repr(e))
+            return None
+        if dat is None:
+            print("SKIPPING entry with no data", self.filenames[i])
+            return None
+        dat = np.asarray(dat).astype(np.float32)
+        if self.stratify_data is not None and "kmeans" not in self.stratify_data:
+            strat_data = self.stratify_data["reader"](self.stratify_data["filename"][i], \
+                                                      **self.stratify_data["reader_kwargs"])
+        for t in range(len(self.transform_chans)):
+            slc = [slice(None)] * dat.ndim
+            slc[self.chan_dim] = slice(self.transform_chans[t], self.transform_chans[t] + 1)
+            tmp = dat[tuple(slc)]
+            if self.valid_min is not None:
+                inds = np.where(tmp < self.valid_min - 0.00000000005)
+                tmp[inds] = self.transform_value[t]
+            if self.valid_max is not None:
+                inds = np.where(tmp > self.valid_max - 0.00000000005)
+                tmp[inds] = self.transform_value[t]
+
+        dat = np.delete(dat, self.delete_chans, self.chan_dim)
+
+        if self.valid_min is not None:
+            dat[np.where(dat < self.valid_min - 0.00000000005)] = -999999
+        if self.valid_max is not None:
+            dat[np.where(dat > self.valid_max - 0.00000000005)] = -999999
+        if self.fill_value is not None:
+            dat[np.where(dat == self.fill_value)] = -999999
+        dat[np.where(np.logical_not(np.isfinite(dat)))] = -999999
+        dat = np.moveaxis(dat, self.chan_dim, 0)
+        begin = [0, 0]
+        if self.data_fraction > 1:
+            dat_index_1_1 = self.data_fraction_index * int(dat.shape[1] // self.data_fraction)
+            dat_index_1_2 = (self.data_fraction_index + 1) * int(dat.shape[1] // self.data_fraction)
+            if self.data_fraction_index == self.data_fraction - 1:
+                dat_index_1_2 = dat.shape[1]
+            begin = [dat_index_1_1, 0]
+            dat = dat[:, dat_index_1_1:dat_index_1_2, :]
+        if strat_data is not None:
+            #TODO Generalize to multi-class
+            strat_data = strat_data.astype(np.int32)
+            strat_data[np.where(strat_data < 0)] = 0
+            strat_data[np.where(strat_data > 0)] = 1
+        return dat, begin, strat_data
+
+    def _tile_scene(self, scene, begin, window_size, tile_step_final):
+        """Tiles (N, C, th, tw), tile origins (N, 2) and the number of tiles dropped for one scene."""
+        tgts = np.indices(scene.shape[1:])
+        tgts[0, :, :] = tgts[0, :, :] + begin[0]
+        tgts[1, :, :] = tgts[1, :, :] + begin[1]
+        tmp = np.squeeze(view_as_windows(scene, window_size, step=tile_step_final))
+        tmp = tmp.reshape((tmp.shape[0] * tmp.shape[1], tmp.shape[2], tmp.shape[3], tmp.shape[4]))
+        window_size_tgt = [2, window_size[1], window_size[2]]
+        tile_step_tgt = [2, tile_step_final[1], tile_step_final[2]]
+        tgts2 = np.squeeze(view_as_windows(tgts, window_size_tgt, step=tile_step_tgt))
+        tgts2 = tgts2[:, :, :, 0, 0]
+        tgts2 = tgts2.reshape(tgts2.shape[0] * tgts2.shape[1], tgts2.shape[2])
+        print("TESTING INDS", tmp.shape, tgts2.shape)
+
+        count = 0
+        if self.min_valid_fraction is not None:
+            # tile layout (N, C, th, tw): fraction of pixels valid in every channel
+            valid_frac = np.all(tmp > -999999, axis=1).reshape(tmp.shape[0], -1).mean(axis=1)
+            tmax = tmp.reshape(tmp.shape[0], -1).max(axis=1)
+            tstd = tmp.reshape(tmp.shape[0], -1).std(axis=1)
+            keep = (valid_frac >= self.min_valid_fraction) & (tmax > -9999) & (np.abs(tstd) >= 0.0000001)
+            count = int((~keep).sum())
+            # boolean indexing copies, so the window view of the scene can be released
+            return tmp[keep], tgts2[keep], count
+        return np.ascontiguousarray(tmp), np.ascontiguousarray(tgts2), count
+
     def __loaddata__(self):
-
-        data_local = []
+        """Read, tile and filter one scene at a time. For training with subset_training > 0 (no k-means
+        stratification, not basic_preprocess) only a uniform random sample of subset_training tiles over all
+        scenes is kept: every tile gets a uniform random key and the subset_training smallest keys are retained
+        (bottom-k sampling), so memory is bounded by the subset rather than by the archive. Full scenes are not
+        held in memory and tiles are concatenated once, not appended per scene."""
         strat_local = []
-        dat_begin = []
         n_skipped = 0
-        for i in range(0, len(self.filenames)):
-            # Entries may be reader prefixes (e.g. <dir>/SNPP_VIIRS.20240305.L3m.DAY., completed into band files
-            # by the reader) or lists of them, not existing paths: read them as SFDataset does and skip
-            # entries the reader cannot open.
-            if True:
-                print(self.filenames[i])
-                strat_data = None
-                try:
-                    dat = self.read_func(self.filenames[i], **self.read_func_kwargs)
-                except (FileNotFoundError, OSError) as e:
-                    print("SKIPPING unreadable entry", self.filenames[i], repr(e))
-                    n_skipped += 1
-                    continue
-                if dat is None:
-                    print("SKIPPING entry with no data", self.filenames[i])
-                    n_skipped += 1
-                    continue
-                dat = np.asarray(dat).astype(np.float32)
-                if self.stratify_data is not None and "kmeans" not in self.stratify_data:
-                    strat_data = self.stratify_data["reader"](self.stratify_data["filename"][i], \
-                                                              **self.stratify_data["reader_kwargs"])
-                for t in range(len(self.transform_chans)):
-                    slc = [slice(None)] * dat.ndim
-                    slc[self.chan_dim] = slice(self.transform_chans[t], self.transform_chans[t] + 1)
-                    tmp = dat[tuple(slc)]
-                    if self.valid_min is not None:
-                        inds = np.where(tmp < self.valid_min - 0.00000000005)
-                        tmp[inds] = self.transform_value[t]
-                    if self.valid_max is not None:
-                        inds = np.where(tmp > self.valid_max - 0.00000000005)
-                        tmp[inds] = self.transform_value[t]
-                if len(self.transform_chans) > 0:
-                    del slc
-                    del tmp
-
-                dat = np.delete(dat, self.delete_chans, self.chan_dim)
-
-                if self.valid_min is not None:
-                    dat[np.where(dat < self.valid_min - 0.00000000005)] = -999999
-                if self.valid_max is not None:
-                    dat[np.where(dat > self.valid_max - 0.00000000005)] = -999999
-                if self.fill_value is not None:
-                    dat[np.where(dat == self.fill_value)] = -999999
-                dat[np.where(np.logical_not(np.isfinite(dat)))] = -999999
-                dat = np.moveaxis(dat, self.chan_dim, 0)
-                if self.data_fraction > 1:
-                    dat_index_1_1 = self.data_fraction_index * int(dat.shape[1] // self.data_fraction)
-                    dat_index_1_2 = (self.data_fraction_index + 1) * int(dat.shape[1] // self.data_fraction)
-                    #dat_index_2_2 = (self.data_fraction_index+1) * int(dat.shape[2]//self.data_fraction)
-                    if self.data_fraction_index == self.data_fraction - 1:
-                        dat_index_1_2 = dat.shape[1]
-                    #dat_index_2_2 = dat.shape[2]
-                    #dat_index_2_1 = self.data_fraction_index * int(dat.shape[2]//self.data_fraction)
-                    dat_begin.append([dat_index_1_1, 0])
-                    dat = dat[:, dat_index_1_1:dat_index_1_2, :]
-                else:
-                    dat_begin.append([0, 0])
-
-                data_local.append(dat)
-
-                if strat_data is not None:
-                    #TODO Generalize to multi-class
-                    strat_data = strat_data.astype(np.int32)
-                    strat_data[np.where(strat_data < 0)] = 0
-                    strat_data[np.where(strat_data > 0)] = 1
-                    strat_local.append(strat_data)
-
-        if len(data_local) == 0:
-            raise RuntimeError(f"SFDatasetConv: none of the {len(self.filenames)} entries could be read "
-                               f"({n_skipped} skipped), e.g. {self.filenames[:2]}")
-        dat = None
         dim1 = 1
         dim2 = 2
-        self.chan_dim = 0
-        self.n_chans = data_local[0].shape[self.chan_dim]
 
-        self.data = []
-        self.targets = []
-        if self.tile:
-            window_size = [0, 0, 0]
-            tile_step_final = [0, 0, 0]
-            window_size[dim1] = self.tile_size[0]
-            window_size[dim2] = self.tile_size[1]
-            tile_step_final[dim1] = self.tile_step[0]
-            tile_step_final[dim2] = self.tile_step[1]
-            tile_step_final[self.chan_dim] = data_local[0].shape[self.chan_dim]  #*2
-            window_size[self.chan_dim] = data_local[0].shape[self.chan_dim]  #*2
-            window_size = tuple(window_size)
+        k = int(self.subset_training) if self.subset_training is not None else -1
+        kmeans = bool(self.stratify_data) and bool(self.stratify_data.get("kmeans", False)) \
+            if isinstance(self.stratify_data, dict) else False
+        sample_k = self.tile and self.do_shuffle and k > 0 and not kmeans and not self.basic_preprocess
+        rng = np.random.default_rng()
+        tau = np.inf            # current k-th smallest key: tiles with a larger key can never be kept
+        parts = []              # [(tiles, origins, keys)]
+        n_buf = 0
+        n_seen = 0
+
+        def prune():
+            nonlocal parts, n_buf, tau
+            keys = np.concatenate([p[2] for p in parts])
+            if len(keys) <= k:
+                return
+            tau = np.partition(keys, k - 1)[k - 1]
+            del keys
+            for j in range(len(parts)):
+                m = parts[j][2] <= tau
+                parts[j] = (parts[j][0][m], parts[j][1][m], parts[j][2][m])
+            n_buf = sum(len(p[2]) for p in parts)
+
+        window_size = None
+        tile_step_final = None
+        self.init_data_shape = None
         self.stratify_training = []
-        for r in range(len(data_local)):
-            count = 0
-            last_count = len(self.data)
-            sub_data_total = []
-
-            pixel_padding = (window_size[dim1] - 1) // 2
-
-            tgts = np.indices(data_local[r].shape[1:])
-
-            tgts[0, :, :] = tgts[0, :, :] + dat_begin[r][0]
-            tgts[1, :, :] = tgts[1, :, :] + dat_begin[r][1]
-            #tgts = tgts[:,pixel_padding:tgts.shape[1] - pixel_padding,pixel_padding:tgts.shape[2] - pixel_padding]
-            #tgts = np.concatenate((np.full((1,tgts.shape[1], tgts.shape[2]),r, dtype=np.int16), tgts), axis=0)
-            print(data_local[r].shape)
+        data_local = []         # untiled path only
+        n_read = 0
+        for i in range(0, len(self.filenames)):
+            res = self._read_scene(i)
+            if res is None:
+                n_skipped += 1
+                continue
+            dat, begin, strat_data = res
+            n_read += 1
+            if strat_data is not None:
+                strat_local.append(strat_data)
+            print(dat.shape)
             if self.init_data_shape is None:
-                self.init_data_shape = data_local[r].shape
-            if self.tile:
-                tmp = np.squeeze(view_as_windows(data_local[r], window_size, step=tile_step_final))
-                tmp = tmp.reshape((tmp.shape[0] * tmp.shape[1], tmp.shape[2], tmp.shape[3], tmp.shape[4]))
-
-                window_size_tgt = [2, window_size[1], window_size[2]]
-                tile_step_tgt = [2, tile_step_final[1], tile_step_final[2]]
-                tgts2 = np.squeeze(view_as_windows(tgts, window_size_tgt, step=tile_step_tgt))
-                ###cntr = int(tile_step_final[1]/2)
-                tgts2 = tgts2[:, :, :, 0, 0]
-                tgts2 = tgts2.reshape(tgts2.shape[0] * tgts2.shape[1], tgts2.shape[2])
-                #tgts = tgts.reshape((3,tgts.shape[1]*tgts.shape[2])).astype(np.int16)
-                #tgts = np.swapaxes(tgts, 0, 1)
-                print("TESTING INDS", tmp.shape, tgts2.shape)
-
-                delete_inds = []
-                if self.min_valid_fraction is not None:
-                    # tile layout (N, C, th, tw): fraction of pixels valid in every channel
-                    valid_frac = np.all(tmp > -999999, axis=1).reshape(tmp.shape[0], -1).mean(axis=1)
-                    for tle in range(tmp.shape[0]):
-                        if valid_frac[tle] < self.min_valid_fraction or np.max(tmp[tle]) <= -9999:
-                            delete_inds.append(tle)
-                            count = count + 1
-                        elif abs(np.std(tmp[tle])) < 0.0000001:
-                            delete_inds.append(tle)
-                            count = count + 1
-
-                if len(delete_inds) > 0:
-                    # np.delete returns a copy; the result used to be discarded (no tile was dropped)
-                    tmp = np.delete(tmp, delete_inds, axis=0)
-                    tgts2 = np.delete(tgts2, delete_inds, axis=0)
-
-                    #TODO - 0 imputation - fix with mean later
-                #data_local[r][np.where(data_local[r] <= -999999)] = 0.0
-                if isinstance(self.data, list):
-                    self.data = tmp
-                    self.targets = tgts2
-                else:
-                    self.data = np.append(self.data, tmp, axis=0)
-                    self.targets = np.append(self.targets, tgts2, axis=0)
+                self.init_data_shape = dat.shape
+                self.n_chans = dat.shape[0]
+            if not self.tile:
+                data_local.append(dat)
+                continue
+            if window_size is None:
+                window_size = [0, 0, 0]
+                tile_step_final = [0, 0, 0]
+                window_size[dim1] = self.tile_size[0]
+                window_size[dim2] = self.tile_size[1]
+                tile_step_final[dim1] = self.tile_step[0]
+                tile_step_final[dim2] = self.tile_step[1]
+                tile_step_final[0] = dat.shape[0]
+                window_size[0] = dat.shape[0]
+                window_size = tuple(window_size)
+            tiles, tgts2, count = self._tile_scene(dat, begin, window_size, tile_step_final)
+            del dat
+            n_seen += len(tiles)
+            if len(tiles) == 0:
+                print("ERROR NO DATA RECEIVED FROM", self.filenames[i])
+            if sample_k:
+                keys = rng.random(len(tiles))
+                m = keys < tau
+                parts.append((tiles[m], tgts2[m], keys[m]))
+                n_buf += int(m.sum())
+                del tiles, tgts2, keys
+                if n_buf > 1.5 * k:
+                    prune()
             else:
-                if (data_local[r].max() > -999999):
-                    if (data_local[r].mean() == 0.0 and data_local[r].std()):
-                        count = count + 1
-                        continue
-                    else:
-                        np.append(self.data, data_local[r], axis=0)
-                        np.append(self.targets, [r, 0, 0], axis=0)
-                else:
-                    count = count + 1
-                    continue
-            if last_count >= len(self.data):
-                print("ERROR NO DATA RECEIVED FROM", self.filenames[r])
-            elif len(strat_local) > 0:
-                pass
-            #TODO FIX
-            #Preprocess stratification data in same manner
-            #if len(strat_local) > 0:
-            #	strat_local[r] = strat_local[r][self.pixel_padding:strat_local[r].shape[1] - \
-            #	self.pixel_padding,self.pixel_padding:strat_local[r].shape[1] - self.pixel_padding]
-            #print(strat_local[r].shape)
-            #sub_data_strat = np.squeeze(strat_local[r].flatten())
-            #self.stratify_training.append(sub_data_strat)
-            print("SKIPPED", count, "SAMPLES OUT OF", len(self.data), data_local[r].shape, dim1, dim2, self.chan_dim)
+                parts.append((tiles, tgts2, None))
+                n_buf += len(tiles)
+            print("SKIPPED", count, "SAMPLES OUT OF", n_seen, self.init_data_shape, dim1, dim2, 0,
+                  "| kept", n_buf, flush=True)
+
+        if n_read == 0:
+            raise RuntimeError(f"SFDatasetConv: none of the {len(self.filenames)} entries could be read "
+                               f"({n_skipped} skipped), e.g. {self.filenames[:2]}")
+        self.chan_dim = 0
+
+        if not self.tile:
+            # untiled path kept as before (no samples are collected)
+            self.data = []
+            self.targets = []
+        else:
+            if sample_k:
+                prune()
+            if n_buf == 0:
+                raise RuntimeError(f"SFDatasetConv: no tiles passed the validity filter in {n_read} scenes")
+            self.data = np.concatenate([p[0] for p in parts], axis=0)
+            self.targets = np.concatenate([p[1] for p in parts], axis=0)
+            del parts
+            if sample_k:
+                print(f"SFDatasetConv: sampled {len(self.data)} of {n_seen} valid tiles from {n_read} scenes "
+                      f"(subset_training={k}, {n_skipped} entries skipped)", flush=True)
         if self.do_shuffle:
             print("SHUFFLING", self.data.shape, self.targets.shape)
             p = np.random.permutation(self.data.shape[0])
-            self.data_full = torch.from_numpy(self.data[p])  #np.array(self.data).astype(np.float32) #float32
-            self.targets_full = torch.from_numpy(self.targets[p])  #np.array(self.targets).astype(np.int16)
+            self.data = self.data[p]
+            self.targets = self.targets[p]
+            self.data_full = torch.from_numpy(self.data)  #np.array(self.data).astype(np.float32) #float32
+            self.targets_full = torch.from_numpy(self.targets)  #np.array(self.targets).astype(np.int16)
             if len(self.stratify_training) > 0:
                 self.stratify_training = torch.from_numpy(self.stratify_training[p])
         else:
@@ -382,6 +396,27 @@ class SFDatasetConv(SFDataset):
         pass
 
 
+def save_conv_train_cache(out_dir, ds):
+    """Write <out_dir>/train_data.npy (normalized tiles), train_data.indices.npy and
+    encoder_data_transform.ckpt for a preprocessed SFDatasetConv. get_train_dataset_sf reads these
+    instead of re-tiling the inputs (delete them to rebuild the training sample)."""
+    def _np(a):
+        return a.detach().cpu().numpy() if torch.is_tensor(a) else np.asarray(a)
+
+    os.makedirs(out_dir, exist_ok=True)
+    data, tgts = _np(ds.data_full), _np(ds.targets_full)
+    # write the arrays under temporary names first so an interrupted save is not mistaken for a cache
+    np.save(os.path.join(out_dir, "train_data.tmp.indices.npy"), tgts)
+    np.save(os.path.join(out_dir, "train_data.tmp.npy"), data)
+    if getattr(ds, "mean_per_channel", None):
+        state_dict = {"mean_per_channel": [float(m) for m in ds.mean_per_channel],
+                      "std_per_channel": [float(s) for s in ds.std_per_channel]}
+        torch.save(state_dict, os.path.join(out_dir, "encoder_data_transform.ckpt"))
+    os.replace(os.path.join(out_dir, "train_data.tmp.indices.npy"), os.path.join(out_dir, "train_data.indices.npy"))
+    os.replace(os.path.join(out_dir, "train_data.tmp.npy"), os.path.join(out_dir, "train_data.npy"))
+    return tuple(data.shape)
+
+
 def run_data_prep_conv(yml_conf):
     """
     Training-sample prep for tiled encoders (data.tile: true; conv DBN, MAE, I-JEPA, BYOL), called by
@@ -407,17 +442,8 @@ def run_data_prep_conv(yml_conf):
                                 subset_training=yml_conf["encoder"]["subset_training"], stratify_data=stratify_data,
                                 basic_preprocess=False, min_valid_fraction=d.get("min_valid_fraction", 0.5))
 
-    def _np(a):
-        return a.detach().cpu().numpy() if torch.is_tensor(a) else np.asarray(a)
-
-    data, tgts = _np(x2.data_full), _np(x2.targets_full)
-    np.save(os.path.join(out_dir, "train_data.indices"), tgts)
-    np.save(os.path.join(out_dir, "train_data"), data)
-    if getattr(x2, "mean_per_channel", None):
-        state_dict = {"mean_per_channel": [float(m) for m in x2.mean_per_channel],
-                      "std_per_channel": [float(s) for s in x2.std_per_channel]}
-        torch.save(state_dict, os.path.join(out_dir, "encoder_data_transform.ckpt"))
-    print("run_data_prep_conv:", os.path.join(out_dir, "train_data.npy"), tuple(data.shape), flush=True)
+    shape = save_conv_train_cache(out_dir, x2)
+    print("run_data_prep_conv:", os.path.join(out_dir, "train_data.npy"), shape, flush=True)
 
 
 def main(yml_fpath):
