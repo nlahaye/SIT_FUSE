@@ -44,12 +44,13 @@ def _truncate_to_variance(pca, target):
 
 class PCAEncoder(nn.Module):
     #I dont allow for variation of n_clusters in each prototype, as SWAV does
-    def __init__(self, n_components=0.99, svd_solver='full', random_state=None):
+    def __init__(self, n_components=0.99, svd_solver='full', random_state=None, whiten=False):
         super(PCAEncoder, self).__init__()
 
         self.n_components = n_components
         self.random_state = random_state
-        self.pca = PCA(n_components=n_components, svd_solver = svd_solver)
+        self.whiten = bool(whiten)
+        self.pca = PCA(n_components=n_components, svd_solver = svd_solver, whiten=self.whiten)
 
 
     def fit(self, x, svd_solver="auto", max_components=1024):
@@ -64,6 +65,15 @@ class PCAEncoder(nn.Module):
 
         n_comp = self.n_components
         frac = isinstance(n_comp, float) and 0 < n_comp < 1
+        if n_comp is not None and not frac:
+            n_comp = int(n_comp)
+            if n_comp > min(n_samples, n_features):
+                # fixed component count above the input width (e.g. 256 on a 144-feature GOES input): keep all
+                print(f"PCAEncoder: n_components={n_comp} > min({n_samples}, {n_features}); "
+                      f"using {min(n_samples, n_features)}", flush=True)
+                n_comp = min(n_samples, n_features)
+        if n_comp is None and solver == "randomized":
+            n_comp = int(min(max_components, n_samples, n_features))
         if solver == "randomized" and frac:
             n_comp = int(min(max_components, n_samples, n_features))
         if solver == "full" and n_samples * n_features >= LAPACK_MAX_ELEMENTS:
@@ -75,8 +85,8 @@ class PCAEncoder(nn.Module):
                   f"fitting on {rows} random rows", flush=True)
 
         print(f"PCAEncoder: fitting {x.shape[0]}x{n_features} ({x.dtype}) with svd_solver='{solver}', "
-              f"n_components={n_comp}", flush=True)
-        self.pca = PCA(n_components=n_comp, svd_solver=solver, random_state=self.random_state)
+              f"n_components={n_comp}, whiten={self.whiten}", flush=True)
+        self.pca = PCA(n_components=n_comp, svd_solver=solver, random_state=self.random_state, whiten=self.whiten)
         self.pca.fit(x)
         if solver == "randomized" and frac:
             _truncate_to_variance(self.pca, self.n_components)

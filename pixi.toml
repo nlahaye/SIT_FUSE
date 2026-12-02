@@ -100,6 +100,7 @@ sit_fuse = { path = ".", editable = true }
 [target.linux-64-cuda.dependencies]
 pytorch-gpu = "*"
 cuda-version = "12.*"         # pin to <= driver's CUDA (nvidia-smi), e.g. "12.6.*"
+cudnn = "9.*"
 
 [target.linux-64-cpu.dependencies]
 pytorch-cpu = "*"

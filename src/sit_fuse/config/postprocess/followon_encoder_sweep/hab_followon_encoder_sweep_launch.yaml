@@ -18,16 +18,20 @@
 #   tiles with < 50 % valid pixels are dropped from training only.
 #
 #   Scoring (encoder_sweep_variants.yaml): VIIRS-only UQ heads, day gap off, leave-one-year-out with folds 2023 and
-#   2025 (both outside the 2024 encoder training window), 4 targets, pooled over the two folds, paired bootstraps.
+#   2025 (both outside the 2024 encoder training window), 5 targets (+ cDA), pooled over the two folds, paired bootstraps.
 #     compare_rep  <arm>_rep  (SIT-FUSE features of each encoder) and phys, baseline dbn_prod_rep
 #     compare_env  <arm>_env  (+ environmental + standard products), baseline phys: does each representation add
 #                  skill beyond physics; dbn_seed1 - dbn_prod gives the size of a difference that is only retraining
+#     compare_cda  cellular DA per variant: direct cDA head vs cDA derived from the pDA and PN-total heads
+#                  (log10 cDA = log10 pDA + 6 - log10 PN, PN >= 1000 cells/L; Gaussian copula with rho fitted per
+#                  season on the fold's training matchups, plus independence and comonotonic bounds), baseline direct
 #     composites   cluster -> environment signatures per arm (share of clusters with |AUC - 0.5| >= 0.2, q < 0.05)
 #
 #   roles x yr ─► variants ─┬─► train_eval_ref x v x yr x sp ────────────────────────────┐
 #                           │                                                             ├─► pool x v ─► compare_{rep,env} x sp
 #   train_spec x arm ─► train x arm (GPU, serial) ─► smoke x arm ─► heads x arm x win ─┬─► train_eval x arm x fs x yr x sp
 #                                                                                      └─► composites x arm
+#   train_eval{_ref} (pDA + PN total) ─► cda_derive{_ref} x v x yr ─► pool_cda x v x method ─► compare_cda x v
 #   composites_prod (production heads, starts immediately)
 #
 #   Representation comparison (Rep_Taxonomy paired views, 2025 scenes, outside the encoder training window):
@@ -57,7 +61,8 @@
 # tiles that touch land are mean-imputed inside the tile, so coastal pixels should be kept, but check).
 #
 # Size: 7 encoder trainings (GPU, one at a time; PCA minutes, the others hours), 7 x 4 head-export windows,
-# 136 VIIRS-only UQ fits (about half the matchups of a pooled fit), 17 pools, 8 compares, 8 composites, 24 embedding
+# 170 VIIRS-only UQ fits (about half the matchups of a pooled fit), 34 derived-cDA runs (minutes each), 17 + 51
+# pools, 10 + 19 compares, 8 composites, 24 embedding
 # exports, 1 bundle, 1 Rep_Taxonomy run, 8 benches, 8 FLOPs counts.
 # Storage: each new arm writes a VIIRS head-output set the size of production pilot_coast_products/VIIRS_no_trop
 # (check with du -sh before starting; 7 arms = 7x that); embeddings (stride 4, float16) a few GB per arm plus its weights. Fold uq/models can be deleted after pool.
@@ -66,7 +71,7 @@
 # within 9 cores, e.g. launcher.cpus 5 here and 4 there. Do not run with another plan that uses GPU 0.
 launcher:
   state_dir: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/launch/followon_encoder_sweep
-  gpus: [1]
+  gpus: [0]
   cpus: 9
   pin_cpus: true
   max_parallel: null
@@ -100,7 +105,7 @@ jobs:
     grid:
       yr: [2023, 2025]
     cpus: 1
-    gpu: 1
+    gpu: 0
     priority: 5
     provides: ["{sw}/roles/roles_y{yr}.csv"]
 
@@ -108,7 +113,7 @@ jobs:
   - name: variants
     cmd: "{py} -m {fo}.variants hab -s {cfg}/encoder_sweep_variants.yaml"
     cpus: 1
-    gpu: 1
+    gpu: 0
     priority: 5
     after: [{name: roles, "on": []}]
 
@@ -118,7 +123,7 @@ jobs:
     grid:
       arm: &arms [pca, conv_dbn, ijepa, byol, dbn_seed1, mae, rtdbn]
     cpus: 1
-    gpu: 1
+    gpu: 0
     priority: 5
 
   # encoder pretraining + 800 / 100 cluster heads; whole GPU, one arm at a time, in the listed order;
@@ -126,7 +131,7 @@ jobs:
   - name: train
     cmd: >-
       mkdir -p {sw}/{arm}/config/model &&
-      {meter} --arm {arm} --stage train --gpus 1 --
+      {meter} --arm {arm} --stage train --gpus 0 --
       {py} -m {habs}.hab_training_pipeline -y {sw}/{arm}/train_{arm}.yaml -n 6
     cases:
       - {arm: pca}
@@ -172,9 +177,9 @@ jobs:
     grid:
       v: [dbn_prod_rep, dbn_prod_env, phys]
       yr: [2023, 2025]
-      sp: &species [Pseudo_nitzschia_seriata_group, Pseudo_nitzschia_delicatissima_group, Pseudo_nitzschia_total, pDA]
+      sp: &species [Pseudo_nitzschia_seriata_group, Pseudo_nitzschia_delicatissima_group, Pseudo_nitzschia_total, pDA, cDA]
     cpus: 4
-    gpu: 1
+    gpu: 0
     priority: 2
     after: [{name: variants, "on": []}]
 
@@ -186,25 +191,95 @@ jobs:
       yr: [2023, 2025]
       sp: *species
     cpus: 4
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: heads, "on": [arm]}]
 
-  # every sample scored once, by the model that never saw its year
+  # derived cDA from the pDA and PN-total test predictions of the same fold (no retraining; copula rho from the
+  # fold's training matchups); writes {sw}/<v>_y<yr>/uq_cda_<method>; skipped when newer than both inputs
+  - name: cda_derive_ref
+    cmd: "{py} -m {mod}.hab_cda_derived -y {sw}/{v}_y{yr}/hab_{v}_y{yr}.yaml --methods copula,independence,comonotonic"
+    grid:
+      v: [dbn_prod_rep, dbn_prod_env, phys]
+      yr: [2023, 2025]
+    cpus: 1
+    gpu: 0
+    priority: 1
+    after: [{name: train_eval_ref, "on": [v, yr]}]
+
+  - name: cda_derive
+    cmd: "{py} -m {mod}.hab_cda_derived -y {sw}/{arm}_{fs}_y{yr}/hab_{arm}_{fs}_y{yr}.yaml --methods copula,independence,comonotonic"
+    grid:
+      arm: *arms
+      fs: [rep, env]
+      yr: [2023, 2025]
+    cpus: 1
+    gpu: 0
+    priority: 1
+    after: [{name: train_eval, "on": [arm, fs, yr]}]
+
+  # every sample scored once, by the model that never saw its year (all targets, including the direct cDA)
   - name: pool
     cmd: >-
       {py} -m {fo}.year_holdout pool --fold 2023={sw}/{v}_y2023/uq --fold 2025={sw}/{v}_y2025/uq
-      --out {sw}/pooled/{v}/uq
+      --out {sw}/pooled/{v}/uq && test -d {sw}/pooled/{v}/uq
     grid:
       v: [dbn_prod_rep, dbn_prod_env, phys,
           pca_rep, pca_env, conv_dbn_rep, conv_dbn_env, ijepa_rep, ijepa_env, byol_rep, byol_env,
           dbn_seed1_rep, dbn_seed1_env, mae_rep, mae_env, rtdbn_rep, rtdbn_env]
     cpus: 1
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: train_eval_ref, "on": []}, {name: train_eval, "on": []}]
 
+  - name: pool_cda
+    cmd: >-
+      {py} -m {fo}.year_holdout pool --fold 2023={sw}/{v}_y2023/uq_cda_{m} --fold 2025={sw}/{v}_y2025/uq_cda_{m}
+      --out {sw}/pooled/{v}_cda_{m}/uq
+    grid:
+      v: &all_variants [dbn_prod_rep, dbn_prod_env, phys,
+          pca_rep, pca_env, conv_dbn_rep, conv_dbn_env, ijepa_rep, ijepa_env, byol_rep, byol_env,
+          dbn_seed1_rep, dbn_seed1_env, mae_rep, mae_env, rtdbn_rep, rtdbn_env]
+      m: [copula, independence, comonotonic]
+    cpus: 1
+    gpu: 0
+    priority: 1
+    after: [{name: cda_derive_ref, "on": []}, {name: cda_derive, "on": []}]
+
   # ---------------------------------------------------------------- comparisons
+  # direct cDA head vs derived cDA (same samples, same reference values), per variant
+  - name: compare_cda
+    cmd: >-
+      {py} -m {fo}.variant_compare --variant direct={sw}/pooled/{v}/uq
+      --variant copula={sw}/pooled/{v}_cda_copula/uq --variant independence={sw}/pooled/{v}_cda_independence/uq
+      --variant comonotonic={sw}/pooled/{v}_cda_comonotonic/uq
+      --baseline direct --token cellular_domoic_acid --out {sw}/compare_cda/{v} --n-boot 500 --by-site
+    grid:
+      v: *all_variants
+    cpus: 2
+    gpu: 0
+    priority: 1
+    after: [{name: pool, "on": [v]}, {name: pool_cda, "on": [v]}]
+
+  # derived (copula) cDA across encoders, same layout as compare_rep / compare_env
+  - name: compare_cda_arms
+    cmd: >-
+      {py} -m {fo}.variant_compare --token cellular_domoic_acid --n-boot 500 --by-site
+      --variant phys={sw}/pooled/phys_cda_copula/uq
+      --variant dbn_prod_{fs}={sw}/pooled/dbn_prod_{fs}_cda_copula/uq --variant dbn_seed1_{fs}={sw}/pooled/dbn_seed1_{fs}_cda_copula/uq
+      --variant pca_{fs}={sw}/pooled/pca_{fs}_cda_copula/uq --variant conv_dbn_{fs}={sw}/pooled/conv_dbn_{fs}_cda_copula/uq
+      --variant byol_{fs}={sw}/pooled/byol_{fs}_cda_copula/uq --variant ijepa_{fs}={sw}/pooled/ijepa_{fs}_cda_copula/uq
+      --variant mae_{fs}={sw}/pooled/mae_{fs}_cda_copula/uq --variant rtdbn_{fs}={sw}/pooled/rtdbn_{fs}_cda_copula/uq
+      --baseline {base} --out {sw}/compare_{fs}_cda_copula
+    cases:
+      - {fs: rep, base: dbn_prod_rep}
+      - {fs: env, base: phys}
+    id_keys: [fs]
+    cpus: 2
+    gpu: 0
+    priority: 1
+    after: [{name: pool_cda, "on": []}]
+
   - name: compare_rep
     cmd: >-
       {py} -m {fo}.variant_compare --variant dbn_prod_rep={sw}/pooled/dbn_prod_rep/uq
@@ -218,9 +293,10 @@ jobs:
       - {sp: Pseudo_nitzschia_delicatissima_group, tok: pseudo_nitzschia_delicatissima_bloom}
       - {sp: Pseudo_nitzschia_total,               tok: pseudo_nitzschia_total_bloom}
       - {sp: pDA,                                  tok: particulate_domoic_acid}
+      - {sp: cDA,                                  tok: cellular_domoic_acid}
     id_keys: [tok]
     cpus: 2
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: pool, "on": []}]
 
@@ -235,7 +311,7 @@ jobs:
     cases: *tokens
     id_keys: [tok]
     cpus: 2
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: pool, "on": []}]
 
@@ -246,7 +322,7 @@ jobs:
       --sensors snpp,jpss1,jpss2 --start 2023-01-01 --end 2026-09-30
       --every 5 --pixels-per-scene 4000 --out {sw}/composites/dbn_prod
     cpus: 3
-    gpu: 1
+    gpu: 0
     priority: 2
     after: [{name: variants, "on": []}]
 
@@ -258,7 +334,7 @@ jobs:
     grid:
       arm: *arms
     cpus: 3
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: heads, "on": [arm]}]
 
@@ -305,7 +381,7 @@ jobs:
       --view mae_snpp={sw}/embeds/mae_snpp --view mae_jpss1={sw}/embeds/mae_jpss1 --view mae_jpss2={sw}/embeds/mae_jpss2
       --view rtdbn_snpp={sw}/embeds/rtdbn_snpp --view rtdbn_jpss1={sw}/embeds/rtdbn_jpss1 --view rtdbn_jpss2={sw}/embeds/rtdbn_jpss2
     cpus: 2
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: export, "on": []}]
 
@@ -314,7 +390,7 @@ jobs:
       PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.intercompare.paired_views
       -y {rt}/reptaxonomy/config/sample/paired_views_hab_encoder_sweep.yaml
     cpus: 6
-    gpu: 1
+    gpu: 0
     priority: 1
     after: [{name: pair, "on": []}]
 
@@ -336,7 +412,7 @@ jobs:
   # runs once the other jobs have drained; embeddings are deleted afterwards
   - name: bench
     cmd: >-
-      {meter} --arm {arm} --stage inference --tag wk20250701 --gpus 1 --exclusive --
+      {meter} --arm {arm} --stage inference --tag wk20250701 --gpus 0 --exclusive --
       {py} -m {fo}.embed_views export -y {prodyaml} --instrument viirs --key no_trop
       --model-config {mcfg} --model-dir {mdir} --entries-from {prodcfg}/train_model_VIIRS.yaml
       --name {arm} --out {sw}/resources/bench_tmp/{arm} --start 2025-07-01 --end 2025-07-07
@@ -348,10 +424,11 @@ jobs:
     gpu: 1
     priority: -1
     after: [{name: rep_taxonomy, "on": []}, {name: compare_env, "on": []}, {name: compare_rep, "on": []},
-            {name: composites, "on": []}, {name: flops, "on": []}]
+            {name: composites, "on": []}, {name: flops, "on": []}, {name: compare_cda, "on": []},
+            {name: compare_cda_arms, "on": []}]
 
   # per arm / stage totals (energy, CO2e, water, wall / CPU hours, peak memory) + FLOPs / parameters + skill
-  # (mean RPSS vs phys over the 4 targets, compare_env, overall stratum) and skill per kWh
+  # (mean RPSS vs phys over the 5 targets, compare_env, overall stratum) and skill per kWh
   - name: resources_summary
     cmd: >-
       PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.resources.run_ledger summary --ledger {ledger}
@@ -359,6 +436,6 @@ jobs:
       --skill-arm-col variant --skill-col rpss_vs_baseline --skill-filter stratum=overall --skill-arm-suffix _env
       --out {sw}/resources/resources_summary.csv
     cpus: 1
-    gpu: 1
+    gpu: 0
     priority: -1
     after: [{name: bench, "on": []}]

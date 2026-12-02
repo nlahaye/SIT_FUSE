@@ -30,6 +30,12 @@ YAML (all keys optional; omitting the section keeps the old behaviour):
       inference_batch_size: null  # override generate_output's default (10000, tiled: 5)
       prefetch_files: 0       # generate_output: read the next N input files in a background thread
 
+cuDNN self-check (Lightning training): before the first Trainer is built, get_strategy() runs one small
+conv2d on the GPU in float32 and float16 autocast. If cuDNN cannot execute it (e.g. "GET was unable to find
+an engine to execute this computation", from a cuDNN / driver / torch build mismatch), cuDNN is disabled for
+the process and PyTorch's native convolution kernels are used instead. Env var SIT_FUSE_CUDNN:
+auto (default) | 1 (always keep cuDNN) | 0 (always disable cuDNN).
+
 Overrides (highest priority first): explicit function args / CLI flag
 (--num-threads), env var SIT_FUSE_NUM_THREADS, YAML compute.num_threads.
 
@@ -63,7 +69,7 @@ _THREAD_ENV_VARS = (
     "LOKY_MAX_CPU_COUNT",   # joblib/sklearn n_jobs=-1 (e.g. RandomForest) resolves to this
 )
 
-_STATE = {"applied": None, "threadpool_limiter": None}
+_STATE = {"applied": None, "threadpool_limiter": None, "cudnn_checked": False}
 
 
 def available_cpus():
@@ -387,11 +393,60 @@ def accelerator_uses_gpu(accelerator):
     return False
 
 
+def check_cudnn(verbose=True):
+    """
+    Once per process: make sure cuDNN can run a convolution on this GPU, otherwise disable it
+    (torch.backends.cudnn.enabled = False -> native CUDA convolution kernels, slower but working).
+    Controlled by SIT_FUSE_CUDNN = auto | 1 | 0. Returns True if cuDNN stays enabled.
+    """
+    if _STATE["cudnn_checked"]:
+        try:
+            import torch
+            return bool(torch.backends.cudnn.enabled)
+        except ImportError:
+            return False
+    _STATE["cudnn_checked"] = True
+    try:
+        import torch
+    except ImportError:
+        return False
+    mode = str(os.environ.get("SIT_FUSE_CUDNN", "auto")).strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        torch.backends.cudnn.enabled = False
+        print("SIT-FUSE compute: cuDNN disabled (SIT_FUSE_CUDNN=%s)" % mode, flush=True)
+        return False
+    if mode in ("1", "true", "on", "yes") or not torch.cuda.is_available():
+        return bool(torch.backends.cudnn.enabled)
+    err = None
+    try:
+        dev = torch.device("cuda", torch.cuda.current_device())
+        x = torch.randn(8, 16, 16, 16, device=dev)
+        w = torch.randn(32, 16, 3, 3, device=dev)
+        torch.nn.functional.conv2d(x, w, padding=1)
+        with torch.autocast("cuda", dtype=torch.float16):
+            torch.nn.functional.conv2d(x, w, padding=1)
+        torch.cuda.synchronize(dev)
+    except RuntimeError as e:
+        err = e
+    if err is None:
+        return True
+    torch.backends.cudnn.enabled = False
+    if verbose:
+        print("SIT-FUSE compute: cuDNN convolution failed on %s (torch %s, CUDA %s, cuDNN %s): %s\n"
+              "SIT-FUSE compute: cuDNN disabled for this process; using native CUDA convolutions"
+              % (torch.cuda.get_device_name(dev), torch.__version__, torch.version.cuda,
+                 torch.backends.cudnn.version(), str(err).splitlines()[0]), flush=True)
+    return False
+
+
 def get_strategy(devices, accelerator="auto", num_nodes=1):
     """
     DDP (find_unused_parameters=True, as before) only when more than one process is launched;
     otherwise "auto", which avoids process-group setup and DDP wrapping for single-device runs.
+    GPU runs also get the one-time cuDNN self-check (check_cudnn) before the Trainer is built.
     """
+    if accelerator_uses_gpu(accelerator):
+        check_cudnn()
     if num_local_processes(devices, accelerator) * max(1, int(num_nodes or 1)) > 1:
         from pytorch_lightning.strategies import DDPStrategy
         return DDPStrategy(find_unused_parameters=True)
