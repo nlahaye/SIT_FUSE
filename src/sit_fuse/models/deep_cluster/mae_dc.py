@@ -10,15 +10,24 @@ from sit_fuse.models.encoders.mae_pl import MAE_PL
 from sit_fuse.losses.iid import IID_loss, IID_loss_chunked
 from sit_fuse.models.deep_cluster.mae_segmentor import MAESegmentor
 
+from sit_fuse.models.deep_cluster.cdbn_dc import fuse_features
+
 from torchmetrics.clustering import MutualInfoScore
+from torch.utils.checkpoint import checkpoint
 
 import sys
 import numpy as np
 
 
+# MAE FPN (patch 1, 16x16 tiles): layer maps at 64, 32, 16 and 8 px, 1024 channels, ~33 MB per tile in half
+# precision before the fusion. The fusion is done at the tile size, tile_chunk tiles at a time (fused_chunks).
+from sit_fuse.models.deep_cluster.fused_chunks import fused as mae_fused, fused_pair as mae_fused_pair, tile_probs
+
+
 class MAE_DC(pl.LightningModule):
     #take pretrained model path, number of classes, learning rate, weight decay, and drop path as input
-    def __init__(self, pretrained_model_path, num_classes, lr=1e-3, weight_decay=0, drop_path=0.1, number_heads=1, feature_maps=None):
+    def __init__(self, pretrained_model_path, num_classes, lr=1e-3, weight_decay=0, drop_path=0.1, number_heads=1, feature_maps=None,
+                 tile_chunk=128):
 
         super().__init__()
         self.save_hyperparameters()
@@ -58,123 +67,36 @@ class MAE_DC(pl.LightningModule):
         #define loss
         self.criterion = IID_loss #IIDLoss(1.0, sys.float_info.epsilon)  #IID_loss
         self.rng = np.random.default_rng(None)
+        self.tile_chunk = int(tile_chunk)
  
     def forward(self, x):
-        self.segmentor(x)
-        return x
-    
-    def training_step(self, batch, batch_idx):
-        y = batch
+        # cluster-head probabilities (B, num_classes, H, W), as CDBN_DC.forward; parent labels in Heir_DC,
+        # train_child_heads and the head exports are the argmax of this
+        return tile_probs(self.segmentor, x, chunk=self.tile_chunk)
 
-        tile_size = y.shape
+    def fused(self, x, perturb=False):
+        """Fused FPN embedding at the tile size, computed tile_chunk tiles at a time (see mae_fused)."""
+        return mae_fused(self.segmentor, x, perturb=perturb, chunk=self.tile_chunk)
 
-        y = self.segmentor.encoder(y)
-
-        y2 = []
-        for i in range(len(y)):
-
-
-            y2.append(y[i].clone())
-            y2[i] = y2[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (y[i].shape))).type(y[i].dtype).to(y[i].device)
-
-            y[i] = self.segmentor.upsamples[i](y[i])
-            y2[i] = self.segmentor.upsamples[i](y2[i])
-
-
-
-        y = torch.cat(y, dim=1)
-        y2 = torch.cat(y2, dim=1)
-
-
-        y = self.segmentor.fusion(y)
-        y2 = self.segmentor.fusion(y2)
-
-
-        y = F.interpolate(
-            y,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y2 = F.interpolate(
-            y2,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-
-
+    def _pair_probs(self, batch):
+        y, y2 = mae_fused_pair(self.segmentor, batch, chunk=self.tile_chunk)
         y = F.softmax(self.segmentor.seg_head(y), dim=1)
         y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
+        y = torch.flatten(y.permute(0, 2, 3, 1), start_dim=0, end_dim=2)
+        y2 = torch.flatten(y2.permute(0, 2, 3, 1), start_dim=0, end_dim=2)
+        return y, y2
 
-
-
-        y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
-        y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2) 
-
-
-
+    def training_step(self, batch, batch_idx):
+        y, y2 = self._pair_probs(batch)
         # mean IID loss over 100-pixel chunks, chunk intermediates recomputed in backward (memory)
         loss = IID_loss_chunked(y, y2, chunk=100, lamb=1.0)
         self.log('train_loss', loss, sync_dist=True)
         return loss
 
-
     def validation_step(self, batch, batch_idx):
-        y = batch
-        tile_size = y.shape   
-
- 
-        y = self.segmentor.encoder(y)
-
-        y2 = []
-        for i in range(len(y)):
-
-
-            y2.append(y[i].clone())
-            y2[i] = y2[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (y[i].shape))).type(y[i].dtype).to(y[i].device)
-
-            y[i] = self.segmentor.upsamples[i](y[i])
-            y2[i] = self.segmentor.upsamples[i](y2[i])
-
-
-
-        y = torch.cat(y, dim=1)
-        y2 = torch.cat(y2, dim=1)
-
-        y = self.segmentor.fusion(y)
-        y2 = self.segmentor.fusion(y2)
-
-        y = F.interpolate(
-            y,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y2 = F.interpolate(
-            y2,
-            size=(tile_size[-2], tile_size[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )  # Resize to match labels size
-
-        y = F.softmax(self.segmentor.seg_head(y), dim=1)
-        y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
-
-
-        y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
-        y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2)
-
-        # mean IID loss over 100-pixel chunks, chunk intermediates recomputed in backward (memory)
+        y, y2 = self._pair_probs(batch)
         loss = IID_loss_chunked(y, y2, chunk=100, lamb=1.0)
         self.log('train_loss', loss, sync_dist=True)
-
-
         return loss
 
     def predict_step(self, batch, batch_idx, dataloader_idx):

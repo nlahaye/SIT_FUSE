@@ -11,6 +11,7 @@ from sit_fuse.losses.iid import IID_loss, IID_loss_chunked
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes, OutputProjection, JEPA_Seg
 from sit_fuse.models.deep_cluster.ijepa_segmentor import JEPASegmentor
 from sit_fuse.models.deep_cluster.cdbn_dc import fuse_features
+from sit_fuse.models.deep_cluster.fused_chunks import tile_probs
 
 from torchmetrics.clustering import MutualInfoScore
 
@@ -62,8 +63,9 @@ class IJEPA_DC(pl.LightningModule):
         self.rng = np.random.default_rng(None)
  
     def forward(self, x):
-        self.segmentor(x)
-        return x
+        # cluster-head probabilities (B, num_classes, H, W), as CDBN_DC.forward (it used to return its input, so
+        # parent labels in Heir_DC, train_child_heads and the head exports were the argmax over the input bands)
+        return tile_probs(self.segmentor, x, chunk=getattr(self, "tile_chunk", 128))
     
     def training_step(self, batch, batch_idx):
         y = batch

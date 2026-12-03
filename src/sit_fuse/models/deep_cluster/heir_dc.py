@@ -131,6 +131,10 @@ class Heir_DC(pl.LightningModule):
         elif encoder_type == "mae":
             self.pretrained_model = _load_pl(MAE_DC, pretrained_model_path)
             self.encoder = self.pretrained_model.segmentor.encoder
+            # frozen parent model (as for ijepa): the child heads must not update the ViT, FPN or fusion layers
+            self.pretrained_model.eval()
+            for param in self.pretrained_model.parameters():
+                param.requires_grad = False
         else: 
             self.pretrained_model = _load_pl(DeepCluster, pretrained_model_path) #Why arent these being saved
 
@@ -193,7 +197,8 @@ class Heir_DC(pl.LightningModule):
             #print(encoder_output_size, "HERE")
 
             state_dict = torch.load(clust_tree_ckpt, map_location="cpu")
-            pytorch_total_params = sum(p.numel() for p in self.pretrained_model.pretrained_model.parameters()) + sum(p.numel() for p in self.pretrained_model.mlp_head.parameters())
+            # parameter count of the parent model (BYOL_DC has no mlp_head; count every parent parameter once)
+            pytorch_total_params = sum(p.numel() for p in self.pretrained_model.parameters())
             print("PARAMS 1", pytorch_total_params)
             self.clust_tree, self.lab_full = \
                 load_model(self.clust_tree, n_visible, self, state_dict, self.pretrained_model.device, (self.encoder_type == "ijepa"), self.num_classes) 
@@ -304,7 +309,15 @@ class Heir_DC(pl.LightningModule):
 
         dt = x.dtype
 
-        y = self.pretrained_model.forward(x)
+        fused_x = None
+        if self.encoder_type in ("ijepa", "mae") and hasattr(self.pretrained_model, "segmentor"):
+            # parent probabilities softmax(seg_head(fused)) and the child-head embedding from one chunked encoder
+            # pass (the probabilities come from the clean fused map, the embedding is perturbed if requested)
+            from sit_fuse.models.deep_cluster.fused_chunks import tile_probs_embed
+            y, fused_x = tile_probs_embed(self.pretrained_model.segmentor, x, perturb=perturb,
+                                          chunk=getattr(self.pretrained_model, "tile_chunk", 128))
+        else:
+            y = self.pretrained_model.forward(x)
         #print(y.shape, "Y_SHAPE")
  
         #if hasattr(self.pretrained_model, 'pretrained_model'):
@@ -411,29 +424,13 @@ class Heir_DC(pl.LightningModule):
                 )  # Resize to match labels size
 
             elif self.encoder_type == "ijepa":
-                # resize-then-fuse (equivalent to fuse-then-resize, less memory); noise on the device
-                from sit_fuse.models.deep_cluster.cdbn_dc import fuse_features
-                x = fuse_features(self.pretrained_model.segmentor, self.encoder(x), (tile_size, tile_size),
-                                  perturb=perturb)
+                # fused embedding at the tile size, computed with the parent probabilities above
+                x = fused_x
 
             elif self.encoder_type == "mae":
-                x = self.encoder(x)     
-
-                for i in range(len(x)):
-                    if perturb:
-                        x[i] = x[i] + torch.from_numpy(self.rng.normal(0.0, 0.01, \
-                                (x[i].shape))).type(x[i].dtype).to(x[i].device)
-                    x[i] = self.pretrained_model.segmentor.upsamples[i](x[i])
-                x = torch.cat(x, dim=1)
-                x = self.pretrained_model.segmentor.fusion(x)
-
-                x = F.interpolate(
-                    x,
-                    size=(tile_size, tile_size),
-                    mode="bilinear",
-                    align_corners=False,
-                )  # Resize to match labels size
-
+                # fused embedding at the tile size, tile_chunk tiles at a time (computed with the parent
+                # probabilities above); the 4x MAE FPN maps are ~33 MB per tile otherwise
+                x = fused_x
 
                 #y = F.softmax(self.segmentor.seg_head(y), dim=1)
                 #y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)

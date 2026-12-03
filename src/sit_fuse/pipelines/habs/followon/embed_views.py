@@ -91,12 +91,16 @@ def select_tile_pixels(coord: np.ndarray, tile_hw, stride: int, max_n: int, seed
 
 
 def embed_scene_tiled(model, data, flat_idx: np.ndarray, tile_hw, batch=None):
-    """(E, parent, maxprob) at per-pixel rows flat_idx of a tiled dataset (tile, y, x order)."""
+    """(E, parent, maxprob) at per-pixel rows flat_idx of a tiled dataset (tile, y, x order); batch in pixels."""
     import torch
     from sit_fuse.pipelines.habs.hab_inference_pipeline import _device, iter_batches
     from sit_fuse.pipelines.habs.uq.hab_head_export import _embed, _root_probs
     dev = _device(model)
     per = int(tile_hw[0]) * int(tile_hw[1])
+    # batch is in pixels (as for the per-pixel arms, e.g. --batch-size 20000): iter_batches counts tiles for tiled
+    # data, so 20000 would be 20000 tiles (5.1 M pixels, a 13.7 GiB FPN activation for I-JEPA)
+    if batch:
+        batch = max(1, int(batch) // per)
     order = np.argsort(flat_idx, kind="stable")
     want = flat_idx[order]
     E, P, start, j = [], [], 0, 0
