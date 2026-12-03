@@ -21,7 +21,7 @@ platforms = [
 # 3.11: shap<=0.42.1 (pinned in pyproject.toml) has no cp312 builds on PyPI or conda-forge.
 python = "3.11.*"
 pip = "*"
-numpy = ">=1.26,<2"          # matches the validated env; relax once code is NumPy-2 checked
+numpy = ">=2"          # matches the validated env; relax once code is NumPy-2 checked
 scipy = "*"
 pandas = "*"
 pyarrow = "*"
@@ -78,7 +78,8 @@ tensorboard = "*"            # required by the pytorch-segmentation fork (torch.
 huggingface_hub = "*"
 boto3 = "*"
 requests = "*"
-pillow = "*"
+pillow = ">=12.2"  
+optree = ">=0.20.0,<0.21"
 
 [pypi-dependencies]
 tqdm-joblib = "*"
@@ -98,11 +99,15 @@ sit_fuse = { path = ".", editable = true }
 
 # ---------------------------------------------------------------- torch per platform
 [target.linux-64-cuda.dependencies]
-pytorch-gpu = "*"
-cuda-version = "12.*"         # pin to <= driver's CUDA (nvidia-smi), e.g. "12.6.*"
+pytorch-gpu   = "*"
+cuda-version  = "12.9.*"     # was 12.6.*; runs on driver 570 (CUDA 12.8) via 12.x minor-version compatibility
+cudnn         = ">=9,<9.11"  # cuDNN 9.11+ dropped Volta (V100)
+libstdcxx-ng  = ">=13"
 
 [target.linux-64-cpu.dependencies]
 pytorch-cpu = "*"
+libstdcxx-ng = ">=13"
+
 
 [target.linux-aarch64-cuda.dependencies]
 pytorch-gpu = "*"

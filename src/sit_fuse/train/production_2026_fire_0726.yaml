@@ -55,7 +55,7 @@ animation:
   formats: [mp4, gif]
   basemap: {enabled: true}
   observations:
-    tempo_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .RGB.tif}         # CHECK (context only)
+    tempo_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .RGB.tif}         # CHECK (context only)
     goes:
       kappa0_from: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data
   sets:

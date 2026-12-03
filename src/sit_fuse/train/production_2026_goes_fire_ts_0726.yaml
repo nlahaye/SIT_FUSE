@@ -31,8 +31,11 @@ export: {shards: 4, cpus: 4, gpu: 1}
 
 sensors:
   goes:
-    inputs: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data_2026_07     # CHECK
-    pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.tif"
+    inputs: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data     # CHECK
+    pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.RGB.tif"
+    stand_in_suffix: .RGB.tif 
+
+    #pattern: "OR_ABI-L1b-RadC-M6C01_G18_s*.tif"
     every_minutes: 30                   # 30-MIN: first input per 30-min UTC bin (~36 scenes; was every 5-min scene)
     bbox_filter: false
     heads_from:                         # same-encoder head outputs to link instead of exporting (recursive, tag-checked)

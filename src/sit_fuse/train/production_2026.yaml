@@ -69,7 +69,7 @@ animation:
   formats: [mp4, gif]
   basemap: {enabled: true}
   observations:
-    tempo_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .RGB.tif}         # CHECK
-    tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04_RGB, suffix: .UV_RGB.tif}   # CHECK
+    tempo_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .RGB.tif}         # CHECK
+    tempo_uv_rgb: {dir: /data/nlahaye/remoteSensing/RAD_L1_V04, suffix: .UV_RGB.tif}   # CHECK
     goes:
       kappa0_from: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data   # L1b NetCDFs (reflectance scaling); drop for display-only scaling

@@ -87,7 +87,7 @@ sensors:
     data_pull:
       enabled: true
       puller: goes
-      days: [train]                         # [train, window] to also fill evaluation-window days
+      days: [train, window]                        # [train, window] to also fill evaluation-window days
       archive_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data          # GeoTIFFs (checked first, written here)
       clip_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/clip_nc              # clipped per-band NetCDFs (temporary)
       template: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/preprocess/colocate_and_resample/fuse_goes_tempo_3.yaml  # CHECK
