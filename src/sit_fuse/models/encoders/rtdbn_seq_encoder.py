@@ -153,6 +153,18 @@ def load_rtdbn_encoder(yml_conf, n_features: int, ckpt_dir: str | None = None, f
     return enc
 
 
+def _layer_logger(yml_conf, save_dir, i):
+    """logger.use_wandb: true -> WandbLogger (logger.project / log_model, as the other encoders), one run per layer;
+    otherwise a local CSV log at <save_dir>/logs/encoder_rtdbn_<i>/metrics.csv (LearningRateMonitor needs a logger)."""
+    lg = yml_conf.get("logger", {}) or {}
+    if lg.get("use_wandb"):
+        from pytorch_lightning.loggers import WandbLogger
+        return WandbLogger(project=lg.get("project"), log_model=lg.get("log_model", False), save_dir=save_dir,
+                           name=f"encoder_rtdbn_{i}")
+    from pytorch_lightning.loggers import CSVLogger
+    return CSVLogger(save_dir, name="logs", version=f"encoder_rtdbn_{i}")
+
+
 def pretrain_RTDBN(yml_conf, dataset):
     """Layer-wise RT-DBN pretraining on SFDataModule rows; writes <encoder_dir>/rtdbn.ckpt."""
     import pytorch_lightning as pl
@@ -170,7 +182,25 @@ def pretrain_RTDBN(yml_conf, dataset):
     save_dir = encoder_dir(yml_conf)
     os.makedirs(save_dir, exist_ok=True)
 
-    for i in range(len(rtdbn.models)):
+    # Resume: rtdbn.ckpt is saved after every layer with a <save_dir>/.rtdbn_layer<i>_done marker; layers with a
+    # marker are loaded from it and skipped (encoder.overwrite_model: true retrains every layer).
+    ckpt = os.path.join(save_dir, "rtdbn.ckpt")
+    overwrite = bool(yml_conf["encoder"].get("overwrite_model", False))
+    marks = [os.path.join(save_dir, f".rtdbn_layer{i}_done") for i in range(len(rtdbn.models))]
+    n_done = 0
+    if not overwrite and os.path.exists(ckpt):
+        while n_done < len(marks) and os.path.exists(marks[n_done]):
+            n_done += 1
+        if n_done:
+            rtdbn.load_state_dict(torch.load(ckpt, map_location="cpu"))
+            print(f"pretrain_RTDBN: layers 0..{n_done - 1} already trained ({ckpt}); resuming at layer {n_done}")
+    if overwrite:
+        for m in marks:
+            if os.path.exists(m):
+                os.remove(m)
+
+    lg = yml_conf.get("logger", {}) or {}
+    for i in range(n_done, len(rtdbn.models)):
         prev = list(rtdbn.models[:i]) if i > 0 else None
         model = RTDBN_SF_PL(rtdbn.models[i], save_dir, prev, seq_len=L, window=w,
                             learning_rate=float(lr[i]), momentum=float(mom[i]),
@@ -181,9 +211,14 @@ def pretrain_RTDBN(yml_conf, dataset):
                              precision=tr.get("precision", "32"), max_epochs=int(epochs[i]),
                              callbacks=[LearningRateMonitor(logging_interval="step"), ModelSummary(max_depth=2),
                                         training_checkpoint(save_dir, f"encoder_rtdbn_{i}", int(epochs[i]))],
-                             gradient_clip_val=tr.get("gradient_clip_val"), logger=False)
+                             gradient_clip_val=tr.get("gradient_clip_val"),
+                             logger=_layer_logger(yml_conf, save_dir, i))
         trainer.fit(model, dataset)
+        if lg.get("use_wandb"):
+            import wandb
+            wandb.finish()
         rtdbn.models[i] = model.model
-        torch.save(rtdbn.state_dict(), os.path.join(save_dir, "rtdbn.ckpt"))
+        torch.save(rtdbn.state_dict(), ckpt)
+        open(marks[i], "w").close()
     torch.save(rtdbn.state_dict(), os.path.join(save_dir, "rtdbn.ckpt"))
     return rtdbn
