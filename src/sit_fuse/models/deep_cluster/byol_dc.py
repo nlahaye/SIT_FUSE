@@ -13,7 +13,7 @@ import numpy as np
 
 class BYOL_DC(pl.LightningModule):
     #take pretrained model path, number of classes, learning rate, weight decay, and drop path as input
-    def __init__(self, pretrained_model, num_classes, lr=1e-3, weight_decay=0, number_heads=1, tile_size =5, in_chans=3, model_type = "GCN", save_dir = "."):
+    def __init__(self, pretrained_model, num_classes, lr=1e-3, weight_decay=0, number_heads=1, tile_size =5, in_chans=3, model_type = "GCN", save_dir = ".", freeze_pretrained=False):
 
         super().__init__()
         self.save_dir = save_dir
@@ -33,6 +33,8 @@ class BYOL_DC(pl.LightningModule):
         self.rng = np.random.default_rng(None)
  
         self.model_type = model_type
+        self.freeze_pretrained = freeze_pretrained   # keep frozen layers in eval mode (BatchNorm statistics fixed)
+        self.n_nonfinite = 0
 
     def forward(self, x):
         if self.model_type == "Unet":
@@ -210,12 +212,12 @@ class BYOL_DC(pl.LightningModule):
             x_2 = self.pretrained_model.br9(F.interpolate(self.pretrained_model.br8(x1_2), \
                 size=x.size()[2:], mode='bilinear', align_corners=True))
  
-        x = F.softmax(self.pretrained_model.final_conv(x), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
-        x_2 = F.softmax(self.pretrained_model.final_conv(x_2), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
-
-
-
-        loss = self.criterion(x,x_2, lamb=1.0)[0] #calculate loss
+        # softmax + IID loss in float32: under 16-mixed the joint distribution is fp16, the EPS clamp (2.2e-16)
+        # underflows to 0 and log(0) gives NaN
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = F.softmax(self.pretrained_model.final_conv(x).float(), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
+            x_2 = F.softmax(self.pretrained_model.final_conv(x_2).float(), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
+            loss = self.criterion(x,x_2, lamb=1.0)[0] #calculate loss
         return loss
 
 
@@ -231,8 +233,24 @@ class BYOL_DC(pl.LightningModule):
         elif self.model_type == "DCE":
             loss = self.dce_training_val_step(batch, batch_idx)
 
+        if loss is not None and not torch.isfinite(loss):
+            self.n_nonfinite += 1
+            print(f"BYOL_DC: non-finite train loss at step {self.global_step}, batch skipped ({self.n_nonfinite} so far)")
+            if self.n_nonfinite > 50:
+                raise RuntimeError("BYOL_DC: more than 50 non-finite losses; stopping before a NaN checkpoint is saved")
+            return None
         self.log('train_loss', loss, sync_dist=True)
         return loss
+
+    def on_train_epoch_start(self):
+        if self.freeze_pretrained:
+            self.pretrained_model.eval()
+            self.pretrained_model.final_conv.train()
+
+    def on_train_epoch_end(self):
+        bad = [n for n, p in self.named_parameters() if not torch.isfinite(p).all()]
+        if bad:
+            raise RuntimeError(f"BYOL_DC: non-finite parameters after epoch {self.current_epoch}: {bad[:5]}")
 
 
     def validation_step(self, batch, batch_idx):
@@ -247,7 +265,8 @@ class BYOL_DC(pl.LightningModule):
         elif self.model_type == "DCE":
             loss = self.dce_training_val_step(batch, batch_idx)
 
-        self.log('val_loss', loss, sync_dist=True)
+        if loss is not None and torch.isfinite(loss):
+            self.log('val_loss', loss, sync_dist=True)
         return loss
 
 
