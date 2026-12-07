@@ -192,11 +192,15 @@ pytest = "*"
 ipykernel = "*"
 jupyterlab = "*"
 
+[feature.meter.pypi-dependencies]
+codecarbon = "*"
+calflops = "*"
+
 # ---------------------------------------------------------------- environments
 [environments]
-default = { features = ["naturenet"], solve-group = "main" }
-full = { features = ["extras", "dev", "naturenet"], solve-group = "main" }
-sitfuse = { solve-group = "main" }    # SIT-FUSE only (no NatureNet extras); same versions as default
+default = { features = ["naturenet", "meter"], solve-group = "main" }
+full = { features = ["extras", "dev", "naturenet", "meter"], solve-group = "main" }
+sitfuse = { features = ["meter"], solve-group = "main" }
 viz = { features = ["viz"] }
 
 # ---------------------------------------------------------------- tasks

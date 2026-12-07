@@ -1,0 +1,193 @@
+# Local-launcher plan: encoder-sweep follow-up (diagnostics, metered resources, test-time prior update).
+# Runs next to hab_followon_encoder_sweep_launch.yaml (same {sw}); the I-JEPA rerun, the env-fold reruns and a
+# BYOL retrain go through that plan (RUNBOOK_next_steps.md, steps 1-3). Budget on the HAB host: GPU 0, 9 CPUs.
+#
+#   systemd-run --user --scope -p MemoryMax=108G -p MemoryHigh=100G -p MemorySwapMax=0 \
+#     python -m sit_fuse.local_launcher run hab_followon_next_steps_launch.yaml
+#   one block:   --only 'env_check' 'collapse*'      |  --only 'prior*' 'compare_prior*'  |  --only 'flops*' 'bench*' 'energy*' 'resources*'
+#
+# Jobs
+#   env_check          rep vs env feature sets, anc_/phys_ coverage, importance share, identical folds
+#                      -> {sw}/diagnostics/env_check (rerun_jobs.txt: env folds to retrain in the sweep plan)
+#   collapse           encoder vs cluster-head collapse per arm (2025 SNPP embeddings of the export job)
+#                      -> {sw}/diagnostics/collapse/collapse_snpp.csv
+#   prior              test-time prior update of the pooled predictions (lag / window / shrinkage grid) and the
+#                      persistence reference -> {sw}/pooled/<v>_{prior,persist}_l<lag>w<win>k<k>
+#   compare_prior      every arm with the default update (l7 w60 k10) against persistence, per target
+#   compare_prior_sens production DBN: update settings against the unadjusted model, per target
+#   flops              FLOPs / MACs per pixel (needs calflops in the environment)
+#   bench              metered inference benchmark (needs codecarbon; --overwrite replaces the unmetered record)
+#   energy_backfill    estimated training energy for the unmetered train records (bench power x wall time)
+#   resources_summary  as in the sweep plan, now with energy, FLOPs and skill per kWh
+# Rerun after the I-JEPA / BYOL rebuild: --only 'prior*' 'compare_prior*' 'bench.armijepa' 'bench.armbyol'
+#   'flops.armijepa' 'flops.armbyol' 'energy*' 'resources*' --force
+
+launcher:
+  state_dir: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/launch/followon_next_steps
+  gpus: [0]
+  cpus: 9
+  pin_cpus: true
+  max_parallel: null
+  retries: 0
+  nice: 10
+
+vars:
+  py: python
+  root: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526
+  sw: "{root}/followon/encoder_sweep"
+  fo: sit_fuse.pipelines.habs.followon
+  rt: /home/nlahaye/Rep_Taxonomy
+  prodyaml: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/postprocess/hab_reflectance_geotiff_gen_s_ca_2023_2026_full_CA.yaml
+  prodcfg: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/model
+  ledger: "{sw}/resources/ledger"
+  meter: >-
+    PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.resources.run_ledger run --out {sw}/resources/ledger
+    --country USA --region california --ewif 3.14 --wue-site 0 --pue 1.0 --interval 5 --overwrite
+
+jobs:
+  # ---------------------------------------------------------------- diagnostics
+  - name: env_check
+    cmd: >-
+      {py} -m {fo}.env_feature_check --sw {sw} --out {sw}/diagnostics/env_check
+      --arms dbn_prod,phys,pca,conv_dbn,ijepa,byol,dbn_seed1,mae,rtdbn --years 2023,2025
+    cpus: 2
+    gpu: 0
+    priority: 5
+
+  - name: collapse
+    cmd: >-
+      PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.intercompare.collapse --max-files 60
+      --npz-dir dbn_prod={sw}/embeds/dbn_prod_snpp --npz-dir dbn_seed1={sw}/embeds/dbn_seed1_snpp
+      --npz-dir pca={sw}/embeds/pca_snpp --npz-dir conv_dbn={sw}/embeds/conv_dbn_snpp
+      --npz-dir byol={sw}/embeds/byol_snpp --npz-dir ijepa={sw}/embeds/ijepa_snpp
+      --npz-dir mae={sw}/embeds/mae_snpp --npz-dir rtdbn={sw}/embeds/rtdbn_snpp
+      --out {sw}/diagnostics/collapse/collapse_snpp.csv
+    cpus: 2
+    gpu: 0
+    priority: 5
+
+  # ---------------------------------------------------------------- domoic acid / base-rate shift
+  - name: prior
+    cmd: >-
+      {py} -m {fo}.prior_update --pooled {sw}/pooled --variant {v} --lag {lag} --window {win} --k {k} {extra}
+    grid:
+      v: [dbn_prod_rep, dbn_prod_env, phys, pca_rep, pca_env, conv_dbn_rep, conv_dbn_env, ijepa_rep, ijepa_env,
+          byol_rep, byol_env, dbn_seed1_rep, dbn_seed1_env, mae_rep, mae_env, rtdbn_rep, rtdbn_env]
+    cases:
+      - {cfgid: l7w60k10, lag: 7, win: 60, k: 10, extra: ""}            # default (fixed before looking at results)
+      - {cfgid: l7w30k10, lag: 7, win: 30, k: 10, extra: ""}
+      - {cfgid: l14w60k10, lag: 14, win: 60, k: 10, extra: ""}
+      - {cfgid: l7w60k30, lag: 7, win: 60, k: 30, extra: ""}
+      - {cfgid: site_l7w60k10, lag: 7, win: 60, k: 10, extra: "--scope site --min-site 5"}
+      - {cfgid: persist_l7w60k10, lag: 7, win: 60, k: 10, extra: "--persistence"}
+    id_keys: [v, cfgid]
+    cpus: 1
+    gpu: 0
+    priority: 3
+
+  # all arms after the default update vs the persistence reference (does any representation beat recent
+  # in-situ frequencies once the base rate is tracked?)
+  - name: compare_prior
+    cmd: >-
+      {py} -m {fo}.variant_compare --token {tok} --n-boot 500 --by-site
+      --variant persist={sw}/pooled/dbn_prod_rep_persist_l7w60k10/uq
+      --variant dbn_prod_rep={sw}/pooled/dbn_prod_rep/uq
+      --variant phys_prior={sw}/pooled/phys_prior_l7w60k10/uq
+      --variant dbn_prod_{fs}_prior={sw}/pooled/dbn_prod_{fs}_prior_l7w60k10/uq
+      --variant dbn_seed1_{fs}_prior={sw}/pooled/dbn_seed1_{fs}_prior_l7w60k10/uq
+      --variant pca_{fs}_prior={sw}/pooled/pca_{fs}_prior_l7w60k10/uq
+      --variant conv_dbn_{fs}_prior={sw}/pooled/conv_dbn_{fs}_prior_l7w60k10/uq
+      --variant ijepa_{fs}_prior={sw}/pooled/ijepa_{fs}_prior_l7w60k10/uq
+      --variant byol_{fs}_prior={sw}/pooled/byol_{fs}_prior_l7w60k10/uq
+      --variant mae_{fs}_prior={sw}/pooled/mae_{fs}_prior_l7w60k10/uq
+      --variant rtdbn_{fs}_prior={sw}/pooled/rtdbn_{fs}_prior_l7w60k10/uq
+      --baseline persist --out {sw}/compare_prior_{fs}
+    grid:
+      fs: [rep, env]
+    cases: &tokens
+      - {tok: pseudo_nitzschia_seriata_bloom}
+      - {tok: pseudo_nitzschia_delicatissima_bloom}
+      - {tok: pseudo_nitzschia_total_bloom}
+      - {tok: particulate_domoic_acid}
+      - {tok: cellular_domoic_acid}
+    id_keys: [fs, tok]
+    cpus: 2
+    gpu: 0
+    priority: 2
+    after: [{name: prior, "on": []}]
+
+  - name: compare_prior_sens
+    cmd: >-
+      {py} -m {fo}.variant_compare --token {tok} --n-boot 500 --by-site
+      --variant dbn_prod_rep={sw}/pooled/dbn_prod_rep/uq
+      --variant l7w60k10={sw}/pooled/dbn_prod_rep_prior_l7w60k10/uq
+      --variant l7w30k10={sw}/pooled/dbn_prod_rep_prior_l7w30k10/uq
+      --variant l14w60k10={sw}/pooled/dbn_prod_rep_prior_l14w60k10/uq
+      --variant l7w60k30={sw}/pooled/dbn_prod_rep_prior_l7w60k30/uq
+      --variant site_l7w60k10={sw}/pooled/dbn_prod_rep_prior_l7w60k10_site/uq
+      --variant persist={sw}/pooled/dbn_prod_rep_persist_l7w60k10/uq
+      --baseline dbn_prod_rep --out {sw}/compare_prior_sens
+    cases: *tokens
+    id_keys: [tok]
+    cpus: 2
+    gpu: 0
+    priority: 2
+    after: [{name: prior, "on": []}]
+
+  # ---------------------------------------------------------------- resources (after pixi install, step 4)
+  - name: flops
+    cmd: >-
+      {py} -c "import calflops" &&
+      {py} -m {fo}.encoder_cost -y {prodyaml} --instrument viirs --model-config {mcfg} --model-dir {mdir}
+      --entries-from {prodcfg}/train_model_VIIRS.yaml --name {arm} --start 2025-07-01 --end 2025-07-07
+      --out {sw}/resources/flops
+    cases: &arm_models
+      - {arm: dbn_prod, mcfg: "/home/nlahaye/SIT_FUSE/src/sit_fuse/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/OC_SIF_HABs_2025/VIIRS_no_trop/"}
+      - {arm: pca, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/pca/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/PCA/VIIRS_no_trop/"}
+      - {arm: conv_dbn, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/conv_dbn/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/CONV_DBN/VIIRS_no_trop/"}
+      - {arm: ijepa, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/ijepa/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/IJEPA/VIIRS_no_trop/"}
+      - {arm: byol, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/byol/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/BYOL/VIIRS_no_trop/"}
+      - {arm: dbn_seed1, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/dbn_seed1/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/DBN_SEED1/VIIRS_no_trop/"}
+      - {arm: mae, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/mae/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/MAE/VIIRS_no_trop/"}
+      - {arm: rtdbn, mcfg: "/mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/followon/encoder_sweep/rtdbn/config/model/train_model_VIIRS.yaml", mdir: "/mnt/data1/HAB_MODEL_WEIGHTS/FOLLOWON/ENC_SWEEP/RTDBN/VIIRS_no_trop/"}
+    id_keys: [arm]
+    cpus: 2
+    gpu: 0.5
+    priority: 1
+
+  # whole budget (exclusive), metered at 5 s; runs after the diagnostics / comparisons have drained
+  - name: bench
+    cmd: >-
+      {py} -c "import codecarbon" &&
+      {meter} --arm {arm} --stage inference --tag wk20250701 --gpus 0 --exclusive --
+      {py} -m {fo}.embed_views export -y {prodyaml} --instrument viirs --key no_trop
+      --model-config {mcfg} --model-dir {mdir} --entries-from {prodcfg}/train_model_VIIRS.yaml
+      --name {arm} --out {sw}/resources/bench_tmp/{arm} --start 2025-07-01 --end 2025-07-07
+      --stride 1 --max-per-scene 0 --batch-size 20000 --overwrite
+      && rm -rf {sw}/resources/bench_tmp/{arm}
+    cases: *arm_models
+    id_keys: [arm]
+    cpus: 9
+    gpu: 1
+    priority: -1
+    after: [{name: flops, "on": []}, {name: compare_prior, "on": []}, {name: compare_prior_sens, "on": []},
+            {name: env_check, "on": []}, {name: collapse, "on": []}]
+
+  # train records of runs without CodeCarbon: wall time x the arm's metered bench power (flagged as estimated)
+  - name: energy_backfill
+    cmd: PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.resources.energy_backfill --ledger {ledger} --stages train --apply
+    cpus: 1
+    gpu: 0
+    priority: -1
+    after: [{name: bench, "on": []}]
+
+  - name: resources_summary
+    cmd: >-
+      PYTHONPATH={rt}:$PYTHONPATH {py} -m reptaxonomy.resources.run_ledger summary --ledger {ledger}
+      --flops-dir {sw}/resources/flops --skill-csv '{sw}/compare_env/variant_compare_*.csv'
+      --skill-arm-col variant --skill-col rpss_vs_baseline --skill-filter stratum=overall --skill-arm-suffix _env
+      --out {sw}/resources/resources_summary.csv
+    cpus: 1
+    gpu: 0
+    priority: -1
+    after: [{name: energy_backfill, "on": []}]
