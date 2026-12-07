@@ -90,7 +90,7 @@ INSTRUMENTS: dict[str, Instrument] = {
 # has every suite (e.g. no OLCI / VIIRS FLH): the CMR search then finds nothing and logs it.
 CHL_COLLECTIONS = {"PACE_OCI": ("PACE_OCI_L3M_BGC", "PACE_OCI_L3M_BGC_NRT")}
 SUITE_PRODUCT_RE = {"CHL": r"^chlor_a$", "FLH": r"^nflh$", "KD": r"^Kd_490$",
-                    "IOP": r"^(aph_443|bbp_443|adg_443)$"}
+                    "IOP": r"^(aph|bbp|adg)_44[0-5]$"}   # 443 nm (SNPP, MODIS, OLCI); 445 nm (NOAA-20 / NOAA-21 VIIRS)
 PACE_SUITE_TOKEN = {"RRS": "AOP", "CHL": "BGC", "KD": "KD", "IOP": "IOP"}
 SUITES = ("RRS",) + tuple(SUITE_PRODUCT_RE)
 

@@ -1,0 +1,60 @@
+# Local-launcher plan: VIIRS daily 4 km L3m KD (Kd_490) and IOP (aph / bbp / adg near 443 nm) for the encoder-sweep
+# physical features. SNPP, NOAA-20 (JPSS1) and NOAA-21 (JPSS2) had CHL only in /mnt/data1, so phys_Kd_490 and the
+# IOP columns were empty. Collections (CMR): VIIRSN / VIIRSJ1 / VIIRSJ2 _L3m_KD and _L3m_IOP; IOPs are at 443 nm
+# on SNPP and 445 nm on NOAA-20 / NOAA-21 (sync_l3m_rrs and followon/ancillary.py accept both).
+# Only missing days are fetched; standard files replace NRT files. OB.DAAC needs ~/.netrc (urs.earthdata.nasa.gov).
+# Size: 3 platforms x ~1370 days x (1 KD + 3 IOP files), roughly 5-10 GB in total.
+#
+#   python -m sit_fuse.local_launcher run    hab_followon_viirs_kd_iop_pull_launch.yaml --dry-run
+#   systemd-run --user --scope -p MemoryMax=108G -p MemoryHigh=100G -p MemorySwapMax=0 \
+#     python -m sit_fuse.local_launcher run hab_followon_viirs_kd_iop_pull_launch.yaml
+#   python -m sit_fuse.local_launcher status hab_followon_viirs_kd_iop_pull_launch.yaml
+# Resume / retry: rerun the same command (resumable); failed jobs: --rerun-failed.
+# Resource budget: network bound, 6 jobs x 1 core (2 download threads each), no GPU; can run beside the sweep plan
+# if that plan uses launcher.cpus 3 or fewer meanwhile (9 cores in total).
+launcher:
+  state_dir: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/launch/followon_viirs_kd_iop_pull
+  gpus: []
+  cpus: 6
+  pin_cpus: false
+  max_parallel: null
+  retries: 2              # transient OB.DAAC / CMR errors
+  nice: 10
+
+vars:
+  py: python
+  ocp: /mnt/data1/OC_PRODUCTS
+  state: /mnt/data1/HAB_COMBINED_RUNS/MERGED_TEST_111526/launch/followon_viirs_kd_iop_pull
+  start: "2023-01-01"
+  end: "2026-09-30"
+
+jobs:
+  - name: phys_sync
+    cmd: >-
+      mkdir -p {ocp}/{subdir} &&
+      {py} -m sit_fuse.preprocessing.data_pull.sync_l3m_rrs --suite {suite} --start {start} --end {end}
+      --dir {key}={ocp}/{subdir} --res 4km --layout flat --threads 2
+      --nrt-archive-dir {ocp}/nrt_archive/{subdir}
+      --report {state}/{suite}_sync_{subdir}.csv
+    cases:
+      - {suite: KD,  key: NPP_VIIRS,   subdir: SNPP_VIIRS}
+      - {suite: KD,  key: JPSS1_VIIRS, subdir: JPSS1_VIIRS}
+      - {suite: KD,  key: JPSS2_VIIRS, subdir: JPSS2_VIIRS}
+      - {suite: IOP, key: NPP_VIIRS,   subdir: SNPP_VIIRS}
+      - {suite: IOP, key: JPSS1_VIIRS, subdir: JPSS1_VIIRS}
+      - {suite: IOP, key: JPSS2_VIIRS, subdir: JPSS2_VIIRS}
+    id_keys: [suite, subdir]
+    cpus: 1
+    gpu: 0
+    priority: 1
+
+  # per platform x product: days present, so a short platform (NOAA-21 starts 2023-02) is visible before the rerun
+  - name: inventory
+    cmd: >-
+      for s in SNPP_VIIRS JPSS1_VIIRS JPSS2_VIIRS; do for p in Kd_490 aph_44 bbp_44 adg_44; do
+      echo "$s $p $(ls {ocp}/$s | grep -E 'L3m\.DAY\.(KD|IOP)\.'$p | grep -c 4km)"; done; done
+      | tee {state}/inventory.txt
+    cpus: 1
+    gpu: 0
+    priority: 1
+    after: [{name: phys_sync, "on": []}]

@@ -455,14 +455,34 @@ class Physical:
         self.products = {k: v for k, v in prods.items() if "*" in wanted or k in wanted}
         self._cache: dict[tuple, Any] = {}
 
-    def _find(self, sensor: str, day: pd.Timestamp, suite: str) -> str | None:
+    @staticmethod
+    def _aliases(var: str) -> list[str]:
+        """Band-name aliases: IOPs are at 443 nm on SNPP / MODIS / OLCI, 445 nm on NOAA-20 / NOAA-21 VIIRS and
+        442 nm on PACE; the feature keeps the requested name (phys_aph_443 = aph near 443 nm)."""
+        m = re.match(r"^(aph|bbp|adg)_(44[0-5])$", var)
+        if not m:
+            return [var]
+        return [var] + [f"{m.group(1)}_{b}" for b in ("443", "445", "442", "440") if b != m.group(2)]
+
+    def _find(self, sensor: str, day: pd.Timestamp, suite: str, var: str | None = None) -> tuple[str, str] | None:
+        """(file, variable) for one product. Per-product files (<...>.IOP.aph_443.4km.nc) are matched by product
+        name; a suite file without a product token (PACE: one IOP file) is used as fallback."""
         tok = day.strftime("%Y%m%d")
         suite_re = {"CHL": r"\.(CHL|BGC)\.", "FLH": r"\.FLH\.", "KD": r"\.KD\.", "IOP": r"\.IOP\."}[suite]
+        names = self._aliases(var) if var else []
+        fallback = None
         for d in self.dirs.get(sensor, []):
-            for f in sorted(glob(os.path.join(d, f"*{tok}*L3m*DAY*.nc"))):
-                if re.search(suite_re, os.path.basename(f)) and ".1km." not in f:
-                    return f
-        return None
+            files = [f for f in sorted(glob(os.path.join(d, f"*{tok}*L3m*DAY*.nc")))
+                     if re.search(suite_re, os.path.basename(f)) and ".1km." not in f]
+            for v in names:
+                for f in files:
+                    if f".{v}." in os.path.basename(f):
+                        return f, v
+            for f in files:
+                b = os.path.basename(f)
+                if fallback is None and not re.search(r"\.(chlor_a|nflh|Kd_490|(aph|bbp|adg|a|bb|bbp_unc|aph_unc|adg_unc)_\d+|adg_s|bbp_s)\.", b):
+                    fallback = f
+        return (fallback, var) if fallback else None
 
     def _read(self, path: str, var: str):
         key = (path, var)
@@ -482,14 +502,22 @@ class Physical:
     def features(self, sensor: str, day: pd.Timestamp, lat, lon) -> dict[str, np.ndarray]:
         out = {}
         for var, suite in self.products.items():
-            f = self._find(sensor, day, suite)
+            hit = self._find(sensor, day, suite, var)
             v = np.full(len(lat), np.nan, np.float32)
-            if f is not None:
-                try:
-                    lg, og, a = self._read(f, var)
-                    v = _sample_grid(lg, og, a, np.asarray(lat), np.asarray(lon)).astype(np.float32)
-                except (KeyError, OSError) as e:
-                    LOG.warning("physical %s %s: %s", f, var, e)
+            if hit is not None:
+                f, fvar = hit
+                for cand in dict.fromkeys([fvar] + self._aliases(var)):    # suite files: variable may be aliased
+                    try:
+                        lg, og, a = self._read(f, cand)
+                        v = _sample_grid(lg, og, a, np.asarray(lat), np.asarray(lon)).astype(np.float32)
+                        break
+                    except KeyError:
+                        continue
+                    except OSError as e:
+                        LOG.warning("physical %s %s: %s", f, cand, e)
+                        break
+                else:
+                    LOG.warning("physical %s: none of %s found", f, self._aliases(var))
             if var in ("chlor_a", "Kd_490", "bbp_443", "aph_443", "adg_443"):
                 with np.errstate(invalid="ignore", divide="ignore"):
                     v = np.log10(np.where(v > 0, v, np.nan)).astype(np.float32)
