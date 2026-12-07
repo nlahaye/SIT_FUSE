@@ -215,8 +215,8 @@ class BYOL_DC(pl.LightningModule):
         # softmax + IID loss in float32: under 16-mixed the joint distribution is fp16, the EPS clamp (2.2e-16)
         # underflows to 0 and log(0) gives NaN
         with torch.autocast(device_type=x.device.type, enabled=False):
-            x = F.softmax(self.pretrained_model.final_conv(x).float(), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
-            x_2 = F.softmax(self.pretrained_model.final_conv(x_2).float(), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
+            x = F.softmax(self.pretrained_model.final_conv(x.float()), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
+            x_2 = F.softmax(self.pretrained_model.final_conv(x_2.float()), dim=1).flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0,end_dim=1)
             loss = self.criterion(x,x_2, lamb=1.0)[0] #calculate loss
         return loss
 
