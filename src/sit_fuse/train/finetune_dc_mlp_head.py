@@ -492,8 +492,10 @@ def dc_IJEPA(yml_conf, dataset):
     ckpt_path = os.path.join(encoder_dir, "encoder.ckpt")
     lr = yml_conf["cluster"]["training"]["learning_rate"]
 
+    # cluster.tile_chunk: tiles per FPN pass (default 128; lower it if the FPN still runs out of GPU memory)
     model = IJEPA_DC(ckpt_path, num_classes, weight_decay=0.95, lr = lr,
-                     feature_maps=(yml_conf.get("cluster", {}) or {}).get("feature_maps"))
+                     feature_maps=(yml_conf.get("cluster", {}) or {}).get("feature_maps"),
+                     tile_chunk=int((yml_conf.get("cluster", {}) or {}).get("tile_chunk", 128)))
     for param in model.pretrained_model.parameters():
         param.requires_grad = finetune_encoder
     for param in model.mlp_head.parameters():
@@ -595,28 +597,17 @@ def dc_BYOL(yml_conf, dataset):
         m2 = DeepConvMultiPrototypes(in_chans*8, num_classes, 1)
         #m2 =  MultiPrototypes(output_dim, num_classes, 1)
         model_2 = torch.nn.Sequential(m1, m2)
-    finetune_encoder = yml_conf["cluster"]["training"].get("finetune_encoder", False)  # frozen encoder by default (as HAB)
-    if model_type == "GCN" and not finetune_encoder:
-        # Freeze the whole BYOL network (backbone + GCN decoder: gcn*, br*, decon*), train only final_conv, as for the
-        # other arms. Training the decoder under the IID loss at lr 1e-3 diverged to NaN (HAB encoder sweep).
-        for name, param in model_2.named_parameters():
-            param.requires_grad = name.startswith("final_conv")
-        model_2.eval()
-    elif hasattr(model_2, "backbone"):
+    if hasattr(model_2, "backbone"):
         for param in model_2.backbone.parameters():
                 param.requires_grad = False
         model_2.backbone.eval()
     else:
         for param in model_2[0].parameters():
                 param.requires_grad = False
-        model_2[0].eval()
-    n_train = sum(p.numel() for p in model_2.parameters() if p.requires_grad)
-    print(f"dc_BYOL: {n_train} trainable parameters (finetune_encoder={finetune_encoder})")
+        model_2[0].eval()  
 
-    lr = yml_conf["cluster"]["training"].get("learning_rate", 1e-4)   # was hard-coded 1e-3
-    lr = float(lr[0] if isinstance(lr, (list, tuple)) else lr)
-    model = BYOL_DC(pretrained_model=model_2, num_classes=num_classes, lr=lr, weight_decay=0, number_heads=1, tile_size =img_size, in_chans = in_chans, model_type = model_type,
-                    freeze_pretrained=(model_type == "GCN" and not finetune_encoder))
+
+    model = BYOL_DC(pretrained_model=model_2, num_classes=num_classes, lr=1e-3, weight_decay=0, number_heads=1, tile_size =img_size, in_chans = in_chans, model_type = model_type)
 
     lr_monitor = LearningRateMonitor(logging_interval="step")
     model_summary = ModelSummary(max_depth=2)

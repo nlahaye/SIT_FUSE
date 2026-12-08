@@ -11,7 +11,9 @@ from sit_fuse.losses.iid import IID_loss, IID_loss_chunked
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes, OutputProjection, JEPA_Seg
 from sit_fuse.models.deep_cluster.ijepa_segmentor import JEPASegmentor
 from sit_fuse.models.deep_cluster.cdbn_dc import fuse_features
-from sit_fuse.models.deep_cluster.fused_chunks import tile_probs
+# FPN fusion at the tile size, tile_chunk tiles at a time (as MAE_DC); the full-batch FPN (fpn1 is D -> 8D -> 4D at
+# 2x / 4x the tile size) needed ~16 GiB for one validation batch
+from sit_fuse.models.deep_cluster.fused_chunks import fused_pair, tile_probs
 
 from torchmetrics.clustering import MutualInfoScore
 
@@ -21,7 +23,8 @@ import numpy as np
 
 class IJEPA_DC(pl.LightningModule):
     #take pretrained model path, number of classes, learning rate, weight decay, and drop path as input
-    def __init__(self, pretrained_model_path, num_classes, lr=1e-3, weight_decay=0, drop_path=0.1, number_heads=1, feature_maps=None):
+    def __init__(self, pretrained_model_path, num_classes, lr=1e-3, weight_decay=0, drop_path=0.1, number_heads=1, feature_maps=None,
+                 tile_chunk=128):
 
         super().__init__()
         self.save_hyperparameters()
@@ -61,65 +64,33 @@ class IJEPA_DC(pl.LightningModule):
         #define loss
         self.criterion = IID_loss #IIDLoss(1.0, sys.float_info.epsilon)  #IID_loss
         self.rng = np.random.default_rng(None)
+        self.tile_chunk = max(1, int(tile_chunk))
  
     def forward(self, x):
         # cluster-head probabilities (B, num_classes, H, W), as CDBN_DC.forward (it used to return its input, so
         # parent labels in Heir_DC, train_child_heads and the head exports were the argmax over the input bands)
-        return tile_probs(self.segmentor, x, chunk=getattr(self, "tile_chunk", 128))
+        return tile_probs(self.segmentor, x, chunk=self.tile_chunk)
     
-    def training_step(self, batch, batch_idx):
-        y = batch
-        tile_size = y.shape
-
-        # resize-then-fuse (equivalent to fuse-then-resize, less memory); noise drawn on the device
-        feats = self.segmentor.encoder(y)
-        hw = (tile_size[-2], tile_size[-1])
-        y2 = fuse_features(self.segmentor, feats, hw, perturb=True)
-        y = fuse_features(self.segmentor, feats, hw)
-        del feats
-
-
-
+    def _pair_probs(self, batch):
+        # clean / perturbed cluster probabilities, (B*H*W, K) each; chunked (and checkpointed under grad) in fused_pair
+        y, y2 = fused_pair(self.segmentor, batch, chunk=self.tile_chunk)
         y = F.softmax(self.segmentor.seg_head(y), dim=1)
         y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
+        y = torch.flatten(y.permute(0, 2, 3, 1), start_dim=0, end_dim=2)
+        y2 = torch.flatten(y2.permute(0, 2, 3, 1), start_dim=0, end_dim=2)
+        return y, y2
 
-
-
-        y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
-        y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2) 
-
-
-
+    def training_step(self, batch, batch_idx):
+        y, y2 = self._pair_probs(batch)
         # mean IID loss over 100-pixel chunks, chunk intermediates recomputed in backward (memory)
         loss = IID_loss_chunked(y, y2, chunk=100, lamb=1.0)
         self.log('train_loss', loss, sync_dist=True)
         return loss
 
-
     def validation_step(self, batch, batch_idx):
-        y = batch
-
-        tile_size = y.shape
-    
-        # resize-then-fuse (equivalent to fuse-then-resize, less memory); noise drawn on the device
-        feats = self.segmentor.encoder(y)
-        hw = (tile_size[-2], tile_size[-1])
-        y2 = fuse_features(self.segmentor, feats, hw, perturb=True)
-        y = fuse_features(self.segmentor, feats, hw)
-        del feats
-
-        y = F.softmax(self.segmentor.seg_head(y), dim=1)
-        y2 = F.softmax(self.segmentor.seg_head(y2), dim=1)
-
-
-        y = torch.flatten(y.permute(0,2,3,1), start_dim=0, end_dim=2)
-        y2 = torch.flatten(y2.permute(0,2,3,1), start_dim=0, end_dim=2)
-
-        # mean IID loss over 100-pixel chunks, chunk intermediates recomputed in backward (memory)
+        y, y2 = self._pair_probs(batch)
         loss = IID_loss_chunked(y, y2, chunk=100, lamb=1.0)
         self.log('train_loss', loss, sync_dist=True)
-
-
         return loss
 
     def predict_step(self, batch, batch_idx, dataloader_idx):
