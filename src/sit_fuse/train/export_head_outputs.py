@@ -464,6 +464,10 @@ def select_input_files(cfg: dict, sf_yaml: dict) -> list:
     return files
 
 
+# tiles per forward pass for tiled encoders when head_export.tile_batch_size is not set
+TILE_BATCH_MAX = 256
+
+
 def run(cfg: dict) -> None:
     sf_yaml = read_yaml(cfg["sit_fuse_yaml"])
     ex = cfg.get("head_export", {})
@@ -483,7 +487,14 @@ def run(cfg: dict) -> None:
         raise ValueError("files, georef.reference_geotiffs and georef.subset_inds must align.")
 
     tiled = bool(sf_yaml["data"].get("tile", False))
-    batch = int(ex.get("batch_size", 5 if tiled else 10000))
+    # head_export.batch_size counts pixels for dense encoders but tiles for tiled ones, so the dense templates'
+    # 10000 put 10000 tiles through the encoder / FPN at once (CUDA OOM for BYOL and conv DBN). Tiled models use
+    # head_export.tile_batch_size (default: batch_size capped at TILE_BATCH_MAX).
+    if tiled:
+        batch = int(ex.get("tile_batch_size", min(int(ex.get("batch_size", TILE_BATCH_MAX)), TILE_BATCH_MAX)))
+    else:
+        batch = int(ex.get("batch_size", 10000))
+    batch = max(1, batch)
     Kp, Kc, R = int(ex.get("top_k_parent", 5)), int(ex.get("top_k_child", 3)), int(ex.get("n_parent_ranks", 2))
     names = head_band_names(Kp, Kc, R)
 

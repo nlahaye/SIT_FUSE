@@ -558,12 +558,8 @@ def get_model(yml_conf, n_visible):
     elif encoder_type is not None and encoder_type == "pca":
         encoder = PCAEncoder()
  
-        use_wandb_logger = yml_conf["logger"]["use_wandb"]
-        if use_wandb_logger:
-            encoder_dir = os.path.join(yml_conf["output"]["out_dir"], yml_conf["logger"]["log_out_dir"])
-        encoder_dir = os.path.join(encoder_dir, "encoder")
-
-        encoder.pca = joblib.load(os.path.join(encoder_dir, "pca.pkl"))
+        # <out_dir>[/<log_out_dir>]/encoder, as pretrain_PCA writes it (encoder_dir was unset without W&B)
+        encoder.pca = joblib.load(os.path.join(_encoder_dir(yml_conf), "pca.pkl"))
 
 
     generate_labels = False
