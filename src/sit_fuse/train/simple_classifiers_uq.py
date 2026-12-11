@@ -118,9 +118,22 @@ def build_models(cfg):
 
 
 def fit_soft(model, X, T, cfg, return_prior=False, base_weight=None):
-    """Fit on soft targets via row expansion; optionally return effective prior."""
+    """Fit on soft targets via row expansion; optionally return effective prior.
+    Rows with non-finite targets or weights (e.g. NaN head probabilities) are dropped; they would otherwise be
+    removed silently by expand_soft_targets, and an all-NaN table reached SimpleImputer as a (0, F) array."""
+    ok = np.isfinite(T).all(axis=1)
+    if base_weight is not None:
+        base_weight = np.asarray(base_weight, dtype=np.float64)
+        ok &= np.isfinite(base_weight)
+    if not ok.all():
+        LOG.warning("fit_soft: dropping %d of %d rows with non-finite soft targets or weights", (~ok).sum(), ok.size)
+        X, T = X.iloc[np.where(ok)[0]], T[ok]
+        base_weight = None if base_weight is None else base_weight[ok]
     Xe, ye, we = expand_soft_targets(X, T, base_weight=base_weight,
                                      min_weight=float(cfg.get("soft_target_min_weight", 1e-4)))
+    if len(ye) == 0:
+        raise ValueError(f"fit_soft: no training rows left ({ok.sum()} of {ok.size} rows have finite targets; "
+                         f"all weights <= soft_target_min_weight otherwise). See the target check in the log.")
     model.fit(Xe, ye, clf__sample_weight=we)
     if return_prior:
         return model, effective_training_prior(model, ye, we, T.shape[1])
@@ -299,6 +312,26 @@ def grouped_folds(df, cfg, G="date"):
     if kind != "group":
         raise RuntimeError("Grouped CV is required; got a non-grouped splitter.")
     return list(splitter.split(df, groups=df[G])), cv["n_splits"]
+
+
+def check_targets(T, frame, where):
+    """
+    Log the share of rows whose soft targets are non-finite and, when there are any, the head-output columns
+    that carry the NaNs (parent_top*/r*_child_top* probabilities from export_head_outputs). Raises when no row is
+    usable, so a broken encoder arm fails here with a clear cause instead of inside SimpleImputer.
+    """
+    bad = ~np.isfinite(T).all(axis=1)
+    if not bad.any():
+        return
+    cols = [c for c in frame.columns if c.endswith("_prob") or c.startswith(("sa_joint_", "sa_parent_"))]
+    nan = {c: float(frame[c].isna().mean()) for c in cols if frame[c].isna().any()}
+    top = ", ".join(f"{c}={v:.1%}" for c, v in sorted(nan.items(), key=lambda kv: -kv[1])[:6]) or "none"
+    LOG.warning("%s: %d of %d rows (%.1f%%) have non-finite soft targets; NaN share by column: %s",
+                where, bad.sum(), bad.size, 100 * bad.mean(), top)
+    if bad.all():
+        raise ValueError(f"{where}: every soft target is non-finite. The head outputs of this encoder arm contain "
+                         f"NaN probabilities ({top}); check the arm's heads (training loss / NaN weights) and "
+                         f"re-export them before training the classifiers.")
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +637,9 @@ def run(cfg, n_workers=1, threads=1, recalibrate_from=None):
                                         for tr, va in folds] + [(factory, cfg, C, [], dev_fit, None, G)],
                         n_workers, threads)
         final_prep = preps.pop()
+        for k, pr in enumerate(preps):
+            check_targets(pr["T_tr"], pr["X_tr"], f"CV fold {k + 1} training targets")
+        check_targets(final_prep["T_tr"], final_prep["X_tr"], "final training targets")
         feats = select_feature_columns(preps[0]["X_va"], cfg.get("features", {}))
         LOG.info("Using %d features", len(feats))
         for (tr, va), pr in zip(folds, preps):

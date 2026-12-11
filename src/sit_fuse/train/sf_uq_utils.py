@@ -51,6 +51,60 @@ try:
 except ImportError:                                   # pragma: no cover
     pass
 
+
+def _numpy2_pickle_compat(force=False):
+    """Let NumPy 1.x load joblib/pickle files written under NumPy 2 (e.g. models / calibrators trained in an env
+    that had NumPy 2). NumPy 2 pickles a BitGenerator as its class and a Generator / RandomState as its BitGenerator
+    instance; NumPy 1.x only accepts names ("<class ...PCG64> is not a known BitGenerator module"). The pickling
+    helpers are replaced with the NumPy 2 versions, which accept all three forms. NumPy 2 itself is left untouched."""
+    if int(np.__version__.split(".")[0]) >= 2 and not force:
+        return
+    try:
+        import numpy.random._pickle as _rp
+        from numpy.random.bit_generator import BitGenerator as _BG
+    except ImportError:                               # pragma: no cover
+        return
+    if getattr(_rp, "_sit_fuse_np2_compat", False):
+        return
+    names = getattr(_rp, "BitGenerators", {})
+
+    def _bit_generator_ctor(bit_generator="MT19937"):
+        if isinstance(bit_generator, type):
+            return bit_generator()
+        if bit_generator in names:
+            return names[bit_generator]()
+        raise ValueError(str(bit_generator) + " is not a known BitGenerator module.")
+
+    def _generator_ctor(bit_generator_name="MT19937", bit_generator_ctor=_bit_generator_ctor):
+        if isinstance(bit_generator_name, _BG):
+            return np.random.Generator(bit_generator_name)
+        return np.random.Generator(bit_generator_ctor(bit_generator_name))
+
+    def _randomstate_ctor(bit_generator_name="MT19937", bit_generator_ctor=_bit_generator_ctor):
+        if isinstance(bit_generator_name, _BG):
+            return np.random.RandomState(bit_generator_name)
+        return np.random.RandomState(bit_generator_ctor(bit_generator_name))
+
+    setattr(_rp, "__bit_generator_ctor", _bit_generator_ctor)
+    setattr(_rp, "__generator_ctor", _generator_ctor)
+    setattr(_rp, "__randomstate_ctor", _randomstate_ctor)
+    _rp._sit_fuse_np2_compat = True
+    # NumPy 2 pickles reference numpy._core.*; NumPy 1.x keeps those modules in numpy.core
+    try:
+        import numpy._core  # noqa: F401
+        import numpy._core.multiarray  # noqa: F401
+    except ImportError:                               # pragma: no cover
+        import importlib
+        _sys.modules.setdefault("numpy._core", importlib.import_module("numpy.core"))
+        for sub in ("multiarray", "_multiarray_umath", "numeric", "umath", "fromnumeric"):
+            try:
+                _sys.modules.setdefault(f"numpy._core.{sub}", importlib.import_module(f"numpy.core.{sub}"))
+            except ImportError:
+                pass
+
+
+_numpy2_pickle_compat()
+
 # Pre-existing SIT-FUSE helpers (reused rather than re-implemented)
 from sit_fuse.train.classifier_utils import (
     DEFAULT_NODATA,
@@ -372,9 +426,14 @@ class InvalidClusters:
 
 
 def head_valid_mask(bands: dict[str, np.ndarray], invalid: InvalidClusters | None = None) -> np.ndarray:
-    """Valid head pixels; pixels of excluded clusters are removed when `invalid` is given."""
+    """Valid head pixels; pixels of excluded clusters are removed when `invalid` is given.
+    A pixel also needs finite head probabilities: a NaN probability (e.g. a head that overflowed) keeps a finite
+    argmax label, and one such pixel turns the cluster's agreement table, and with it every soft target, into NaN."""
     lab = bands["joint_label"]
     valid = np.isfinite(lab) & (lab != HEAD_NODATA) & (lab >= 0)
+    for k, v in bands.items():
+        if k.endswith("_prob") or k.endswith("_mass"):
+            valid &= np.isfinite(v)
     if invalid:
         valid &= ~invalid.mask(lab, bands.get("parent_label"))
     return valid

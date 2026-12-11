@@ -1214,8 +1214,13 @@ def cmd_export_shard(a):
     cfg = read(a.cfg)
     out = Path(cfg["output_dir"])
     files = cfg.get("files") or []
-    todo = files if a.force else [f for f in files if not (out / f"{os.path.basename(str(_first(f)))}.head_outputs.tif").exists()]
-    print(f"export-shard {a.cfg}: {len(todo)} of {len(files)} scenes to export")
+    def done(f):
+        b = os.path.basename(str(_first(f)))
+        return (out / f"{b}.head_outputs.tif").exists() or (out / f"{b}.head_outputs.empty").exists()
+    todo = files if a.force else [f for f in files if not done(f)]
+    empty = sum((out / f"{os.path.basename(str(_first(f)))}.head_outputs.empty").exists() for f in files)
+    print(f"export-shard {a.cfg}: {len(todo)} of {len(files)} scenes to export"
+          + (f" ({empty} skipped earlier with no valid samples)" if empty and not a.force else ""))
     if not todo:
         return
     tmp = Path(a.cfg).resolve().with_suffix(".todo.yaml")

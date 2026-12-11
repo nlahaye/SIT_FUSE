@@ -515,12 +515,28 @@ def run(cfg: dict) -> None:
             if x.ndim == 4:
                 tile_hw = (x.shape[2], x.shape[3])
             chunks.append(rows)
+        if not chunks:
+            # every pixel failed the valid-range / fill checks (e.g. a night or edge scan, or an earlier scan of a
+            # temporal stack with no data here): warn, leave a marker so export-shard counts the scene as done, go on
+            LOG.warning("Skipping %s: no valid samples (all pixels masked); writing %s.head_outputs.empty",
+                        base, base)
+            (out_dir / f"{base}.head_outputs.empty").write_text(
+                "no valid samples; delete this file to retry the export\n")
+            continue
         rows = np.concatenate(chunks, axis=0)
 
         coord = np.asarray(data.targets_full)
         stack = assemble_scene(coord, rows, tile_hw, margin=tile_margin(sf_yaml, tile_hw),
                                valid=_valid_tiles(data, tile_hw), scene_hw=_scene_hw(data, tile_hw))
         geo_src, grid = resolve_georef_source(fname, ref_tif, use_inputs, sf_yaml, georef_cfg)
+        # rows with non-finite head probabilities (NaN from the encoder or heads) are written as nodata, so every
+        # consumer treats them like masked pixels; a high share points to a broken arm
+        bad = (stack != HEAD_NODATA).any(axis=0) & ~np.isfinite(stack).all(axis=0)
+        if bad.any():
+            have = (stack[0] != HEAD_NODATA).sum()
+            LOG.warning("%s: %d of %d head pixels (%.1f%%) have non-finite probabilities; written as nodata",
+                        base, bad.sum(), have, 100 * bad.sum() / max(have, 1))
+            stack[:, bad] = HEAD_NODATA
         stack, profile = georeference(stack, grid, sub, base)
         LOG.info("%s: georeference source = %s", base, geo_src or "none (no-geo)")
 
@@ -536,6 +552,7 @@ def run(cfg: dict) -> None:
         }
         out_path = out_dir / f"{base}.head_outputs.tif"
         write_band_stack(out_path, dict(zip(names, stack)), profile, tags, nodata=HEAD_NODATA)
+        (out_dir / f"{base}.head_outputs.empty").unlink(missing_ok=True)   # stale marker from an earlier skip
         LOG.info("Wrote %s (%d bands)", out_path, len(names))
 
 
