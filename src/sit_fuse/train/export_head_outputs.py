@@ -529,6 +529,14 @@ def run(cfg: dict) -> None:
         stack = assemble_scene(coord, rows, tile_hw, margin=tile_margin(sf_yaml, tile_hw),
                                valid=_valid_tiles(data, tile_hw), scene_hw=_scene_hw(data, tile_hw))
         geo_src, grid = resolve_georef_source(fname, ref_tif, use_inputs, sf_yaml, georef_cfg)
+        # rows with non-finite head probabilities (NaN from the encoder or heads) are written as nodata, so every
+        # consumer treats them like masked pixels; a high share points to a broken arm
+        bad = (stack != HEAD_NODATA).any(axis=0) & ~np.isfinite(stack).all(axis=0)
+        if bad.any():
+            have = (stack[0] != HEAD_NODATA).sum()
+            LOG.warning("%s: %d of %d head pixels (%.1f%%) have non-finite probabilities; written as nodata",
+                        base, bad.sum(), have, 100 * bad.sum() / max(have, 1))
+            stack[:, bad] = HEAD_NODATA
         stack, profile = georeference(stack, grid, sub, base)
         LOG.info("%s: georeference source = %s", base, geo_src or "none (no-geo)")
 
