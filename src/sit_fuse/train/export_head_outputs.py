@@ -515,6 +515,14 @@ def run(cfg: dict) -> None:
             if x.ndim == 4:
                 tile_hw = (x.shape[2], x.shape[3])
             chunks.append(rows)
+        if not chunks:
+            # every pixel failed the valid-range / fill checks (e.g. a night or edge scan, or an earlier scan of a
+            # temporal stack with no data here): warn, leave a marker so export-shard counts the scene as done, go on
+            LOG.warning("Skipping %s: no valid samples (all pixels masked); writing %s.head_outputs.empty",
+                        base, base)
+            (out_dir / f"{base}.head_outputs.empty").write_text(
+                "no valid samples; delete this file to retry the export\n")
+            continue
         rows = np.concatenate(chunks, axis=0)
 
         coord = np.asarray(data.targets_full)
@@ -536,6 +544,7 @@ def run(cfg: dict) -> None:
         }
         out_path = out_dir / f"{base}.head_outputs.tif"
         write_band_stack(out_path, dict(zip(names, stack)), profile, tags, nodata=HEAD_NODATA)
+        (out_dir / f"{base}.head_outputs.empty").unlink(missing_ok=True)   # stale marker from an earlier skip
         LOG.info("Wrote %s (%d bands)", out_path, len(names))
 
 
