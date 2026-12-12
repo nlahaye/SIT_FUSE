@@ -15,6 +15,29 @@ COV_EIGH_MAX_FEATURES = 30000
 TALL_RATIO = 10
 
 
+# Fill handling. A row (pixel / sample) is fill if any feature is non-finite, has |x| >= FILL_ABS_MAX
+# (NetCDF default fill 9.96921e36 and similar sentinels survive the non-finite check) or equals one of
+# FILL_VALUES. The settings are stored on the fitted sklearn PCA (sf_fill_values / sf_fill_abs_max), so
+# pca.pkl carries them to finetune_dc_mlp_head, the heir stage and the head export.
+FILL_VALUES = (-9999.0, -999.0)
+FILL_ABS_MAX = 1e30
+
+
+def fill_rows(x, fill_values=FILL_VALUES, fill_abs_max=FILL_ABS_MAX, chunk=1_000_000):
+    """Boolean (n_rows,) mask of fill rows of a 2-D array; evaluated in row chunks to bound memory."""
+    bad = np.zeros(x.shape[0], dtype=bool)
+    for i in range(0, x.shape[0], chunk):
+        b = x[i:i + chunk]
+        m = ~np.isfinite(b)
+        if fill_abs_max is not None:
+            with np.errstate(invalid="ignore"):
+                m |= np.abs(b) >= fill_abs_max
+        for v in fill_values or ():
+            m |= b == v
+        bad[i:i + chunk] = m.any(axis=1)
+    return bad
+
+
 def _sklearn_has_covariance_eigh():
     major, minor = (int(v) for v in sklearn.__version__.split(".")[:2])
     return (major, minor) >= (1, 5)
@@ -51,8 +74,11 @@ def _truncate_to_variance(pca, target):
 
 class PCAEncoder(nn.Module):
     #I dont allow for variation of n_clusters in each prototype, as SWAV does
-    def __init__(self, n_components=0.99, svd_solver='full', random_state=None, whiten=False):
+    def __init__(self, n_components=0.99, svd_solver='full', random_state=None, whiten=False,
+                 fill_values=FILL_VALUES, fill_abs_max=FILL_ABS_MAX):
         super(PCAEncoder, self).__init__()
+        self.fill_values = tuple(float(v) for v in (fill_values or ()))
+        self.fill_abs_max = None if fill_abs_max is None else float(fill_abs_max)
 
         self.n_components = n_components
         self.random_state = random_state
@@ -94,12 +120,19 @@ class PCAEncoder(nn.Module):
         if solver == "covariance_eigh" and x.dtype != np.float64:
             # covariance accumulates over millions of rows; float32 loses precision or overflows
             x = x.astype(np.float64, copy=False)
-        finite = np.isfinite(x)
-        if not finite.all():
-            bad = int((~finite).any(axis=1).sum())
-            print(f"PCAEncoder: dropping {bad} rows with non-finite values", flush=True)
-            x = x[finite.all(axis=1)]
-        del finite
+        bad = fill_rows(x, self.fill_values, self.fill_abs_max)
+        if bad.any():
+            print(f"PCAEncoder: dropping {int(bad.sum())} of {x.shape[0]} rows with fill values "
+                  f"(non-finite, |x| >= {self.fill_abs_max:g} or in {list(self.fill_values)})", flush=True)
+            x = x[~bad]
+        del bad
+        if x.shape[0] < 2:
+            raise ValueError("PCAEncoder: fewer than 2 non-fill training rows; check the training files, "
+                             "delete_chans and the fill settings (pca.fill_values / fill_abs_max)")
+        std = x.std(axis=0)
+        n_const = int((std == 0).sum())
+        if n_const:
+            print(f"PCAEncoder: {n_const} of {n_features} features are constant over the training rows", flush=True)
         print(f"PCAEncoder: value range [{float(x.min()):.4g}, {float(x.max()):.4g}]", flush=True)
         print(f"PCAEncoder: fitting {x.shape[0]}x{n_features} ({x.dtype}) with svd_solver='{solver}', "
               f"n_components={n_comp}, whiten={self.whiten}", flush=True)
@@ -107,6 +140,25 @@ class PCAEncoder(nn.Module):
         self.pca.fit(x)
         if solver == "randomized" and frac:
             _truncate_to_variance(self.pca, self.n_components)
+        ev = np.asarray(self.pca.explained_variance_, float)
+        if not np.isfinite(ev).all() or not np.isfinite(self.pca.components_).all() or ev.sum() <= 0:
+            raise ValueError(
+                f"PCAEncoder: fit is degenerate (explained_variance_ finite={bool(np.isfinite(ev).all())}, "
+                f"sum={float(np.nansum(ev)):.4g}; rows={x.shape[0]}, value range "
+                f"[{float(x.min()):.4g}, {float(x.max()):.4g}], {n_const} constant features). "
+                "Check the training data for remaining fill values.")
+        pos = ev > ev.max() * 1e-12
+        if self.whiten and not pos.all():
+            # whitening divides by sqrt(explained_variance_): drop zero-variance components instead of
+            # producing inf / NaN embeddings
+            k = int(pos.sum())
+            print(f"PCAEncoder: {len(ev) - k} components have ~zero variance; keeping {k} for whitening", flush=True)
+            for attr in ("components_", "explained_variance_", "explained_variance_ratio_", "singular_values_"):
+                setattr(self.pca, attr, getattr(self.pca, attr)[:k])
+            self.pca.n_components_ = k
+            self.pca.n_components = k
+        self.pca.sf_fill_values = self.fill_values
+        self.pca.sf_fill_abs_max = self.fill_abs_max
         print(f"PCAEncoder: kept {self.pca.n_components_} components, explained variance "
               f"{float(np.sum(self.pca.explained_variance_ratio_)):.4f}", flush=True)
         return self
@@ -118,5 +170,18 @@ class PCAEncoder(nn.Module):
 
 
     def forward(self, x):
-        return self.pca.transform(x)
+        """PCA transform; fill rows (see fill_rows) are replaced by the PCA mean first, so they map to the
+        zero embedding instead of NaN / inf. Settings come from the fitted PCA when pca.pkl has them."""
+        x = np.asarray(x)
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1]) if x.ndim != 2 else x
+        fv = getattr(self.pca, "sf_fill_values", self.fill_values if hasattr(self, "fill_values") else FILL_VALUES)
+        fm = getattr(self.pca, "sf_fill_abs_max", self.fill_abs_max if hasattr(self, "fill_abs_max") else FILL_ABS_MAX)
+        bad = fill_rows(x2, fv, fm)
+        if bad.any():
+            x2 = x2.copy()
+            x2[bad] = self.pca.mean_.astype(x2.dtype, copy=False)
+        y = self.pca.transform(x2)
+        y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
+        return y.reshape(*shape[:-1], y.shape[-1]) if x.ndim != 2 else y
 
