@@ -35,6 +35,7 @@ Used by
 """
 
 from __future__ import annotations
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 
 import logging
 import warnings
@@ -313,8 +314,8 @@ def bucket_matchups(matchups: list[dict], truth_field: str, scene_cfg: dict | No
             continue
         r = dict(r)
         r["truth_native"] = ref
-        r[truth_field] = str(dst.resolve())
-        r["annotation_raster"] = str(dst.resolve())
+        r[truth_field] = str(_split_resolve(dst))
+        r["annotation_raster"] = str(_split_resolve(dst))
         r["truth_resampling"] = "bucket_max"
         r["scene_positive_pixels"] = npix
         r["scene_valid_pixels"] = valid
@@ -324,7 +325,7 @@ def bucket_matchups(matchups: list[dict], truth_field: str, scene_cfg: dict | No
     summary = {"enabled": True, "records": len(out), "bucketed": n_b, "dropped_no_valid": n_drop,
                "not_bucketed_other_product": n_skip, "positive_scene_pixels": n_pos,
                "positive_records": sum(1 for r in out if r.get("scene_positive_pixels", 0) > 0),
-               "truth_dir": str(s["truth_dir"].resolve())}
+               "truth_dir": str(_split_resolve(s["truth_dir"]))}
     log.info("scene_grid (bucket max): %d records bucketed (%d other-product records unchanged), "
              "%d with positives, %d positive scene pixels, %d dropped (no valid reference), truth in %s",
              n_b, n_skip, summary["positive_records"], n_pos, n_drop, summary["truth_dir"])

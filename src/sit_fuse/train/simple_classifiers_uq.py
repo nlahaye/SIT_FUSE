@@ -38,6 +38,7 @@ draws are made before dispatch, so results match a serial run.
 """
 
 from __future__ import annotations
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 
 import argparse
 import copy
@@ -534,7 +535,7 @@ def run(cfg, n_workers=1, threads=1, recalibrate_from=None):
         bm = out / "build_manifest.json"
         if not bm.exists() and (src.parent / "build_manifest.json").exists():
             shutil.copy2(src.parent / "build_manifest.json", bm)
-        if src.resolve() == tdir.resolve():
+        if _split_resolve(src) == _split_resolve(tdir):
             bak = tdir / f"previous_calibration_{time.strftime('%Y%m%dT%H%M%S')}"
             bak.mkdir()
             for f in ("calibrators.joblib", "training_summary.json", "holdout_predictions.parquet"):

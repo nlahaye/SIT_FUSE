@@ -63,6 +63,7 @@ Reuses: sit_fuse.utils.read_yaml, classifier_utils.read_raster.
 """
 
 from __future__ import annotations
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 
 import csv
 import datetime as dt
@@ -900,5 +901,5 @@ def finalize(matchups, cfg, *, truth_field, truth_date_field, log=None):
     out = cfg.get("output", {})
     csv_path = out.get("split_csv") or str(Path(out["audit_csv"]).with_suffix("")) + "_splits.csv"
     write_split_csv(rows, csv_path)
-    (log or LOG).info("Split table: %s", Path(csv_path).resolve())
+    (log or LOG).info("Split table: %s", _split_resolve(Path(csv_path)))
     return kept, summary

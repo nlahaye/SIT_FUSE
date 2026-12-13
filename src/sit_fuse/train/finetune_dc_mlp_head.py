@@ -1,7 +1,7 @@
 # Cap native thread pools (OpenMP/BLAS/MKL) before numpy/torch are imported when run
 # as a script (DDP ranks re-run this file, so they pick it up too).
 if __name__ == '__main__':
-    from sit_fuse.compute_resources import limit_env_from_argv
+    from local_launcher.cpus import limit_env_from_argv
     limit_env_from_argv()
 
 import pytorch_lightning as pl
@@ -30,7 +30,7 @@ from sit_fuse.models.deep_cluster.pca_dc import PCA_DC
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes, DeepConvMultiPrototypes
 from sit_fuse.datasets.sf_dataset_module import SFDataModule
 from sit_fuse.utils import read_yaml
-from sit_fuse.compute_resources import apply_compute_limits, num_local_processes, get_strategy, training_checkpoint, accelerator_uses_gpu
+from local_launcher.cpus import apply_compute_limits, num_local_processes, get_strategy, training_checkpoint, accelerator_uses_gpu
  
 from segmentation.models.deeplabv3_plus_xception import DeepLab
 from sit_fuse.models.encoders.gcn_fixed import GCN, load_gcn_state  # corrected ResnetGCN layer4

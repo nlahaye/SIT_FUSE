@@ -54,6 +54,7 @@ export-shard (head export of the shard files whose outputs are missing), rt-conf
 config from the bundles that were written).
 """
 from __future__ import annotations
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 
 import argparse
 import copy
@@ -233,7 +234,7 @@ def head_name(rec):
 # ----------------------------------------------------------------------------- sweep
 class Sweep:
     def __init__(self, reg_path):
-        self.path = Path(reg_path).resolve()
+        self.path = _split_resolve(Path(reg_path))
         self.reg = read(self.path)
         r = self.reg
         self.root = Path(r["sweep_root"])
@@ -256,7 +257,7 @@ class Sweep:
         self._bad = []                                    # unreadable inputs dropped for the current arm/sensor
 
     def ab(self, p):
-        return str(p if os.path.isabs(str(p)) else (self.train_dir / p).resolve())
+        return str(p if os.path.isabs(str(p)) else _split_resolve(self.train_dir / p))
 
     def product_dates(self, p):
         return set().union(*(d for d, ps in self.events.values() if ps is None or p in ps))
@@ -1223,7 +1224,7 @@ def cmd_export_shard(a):
           + (f" ({empty} skipped earlier with no valid samples)" if empty and not a.force else ""))
     if not todo:
         return
-    tmp = Path(a.cfg).resolve().with_suffix(".todo.yaml")
+    tmp = _split_resolve(Path(a.cfg)).with_suffix(".todo.yaml")
     write(tmp, dict(cfg, files=todo))
     rc = subprocess.call([a.py, "export_head_outputs.py", str(tmp)], cwd=a.train_dir)
     if rc:

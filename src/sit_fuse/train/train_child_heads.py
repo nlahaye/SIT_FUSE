@@ -38,7 +38,7 @@ Usage:
   python -m sit_fuse.train.train_child_heads -y model.yaml [--keys 3,17] [--overwrite] [--heir_model_dir DIR]
 """
 if __name__ == '__main__':
-    from sit_fuse.compute_resources import limit_env_from_argv
+    from local_launcher.cpus import limit_env_from_argv
     limit_env_from_argv()
 
 import argparse
@@ -209,7 +209,7 @@ def _save(model, lab_full, path):
 
 def _make_trainer(tr, save_dir, key, yml_conf):
     import pytorch_lightning as pl
-    from sit_fuse.compute_resources import get_strategy
+    from local_launcher.cpus import get_strategy
     logger = False
     kind = str(tr.get("logger", "none")).lower()
     if kind == "csv":
@@ -332,7 +332,7 @@ def _write_manifest(rows, heir_dir, meta):
 
 
 def run(yml_conf, keys=None, overwrite=None, heir_model_dir=None):
-    from sit_fuse.compute_resources import apply_compute_limits, num_local_processes
+    from local_launcher.cpus import apply_compute_limits, num_local_processes
     from sit_fuse.datasets.dataset_utils import get_train_dataset_sf
     from sit_fuse.models.deep_cluster.heir_dc import Heir_DC
     from sit_fuse.train.seeding import apply_seed

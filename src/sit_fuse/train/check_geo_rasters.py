@@ -20,6 +20,7 @@ re-exports the missing scenes and reuses every intact raster.
 """
 
 from __future__ import annotations
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 
 import argparse
 import glob
@@ -40,7 +41,7 @@ def geo_dirs_from_yaml(path: Path) -> list[str]:
         if isinstance(x, dict):
             for k, v in x.items():
                 if k == "geo_dir" and isinstance(v, str):
-                    out.append(v if os.path.isabs(v) else str((path.parent / v).resolve()))
+                    out.append(v if os.path.isabs(v) else str(_split_resolve(path.parent / v)))
                 else:
                     walk(v)
         elif isinstance(x, list):
@@ -83,7 +84,7 @@ def main(argv=None):
 
     roots = list(a.paths)
     for c in a.config:
-        roots += geo_dirs_from_yaml(Path(c).resolve())
+        roots += geo_dirs_from_yaml(_split_resolve(Path(c)))
     roots = list(dict.fromkeys(roots))
     files, partial = [], []
     for r in roots:

@@ -1,7 +1,7 @@
 # Cap native thread pools before numpy/torch load when run as a script
 # (DDP ranks re-run this file, so they pick it up too).
 if __name__ == '__main__':
-    from sit_fuse.compute_resources import limit_env_from_argv
+    from local_launcher.cpus import limit_env_from_argv
     limit_env_from_argv()
 
 import pytorch_lightning as pl
@@ -28,7 +28,7 @@ from sit_fuse.datasets.sf_dataset import SFDataset
 from sit_fuse.datasets.sf_dataset_conv import SFDatasetConv
 from sit_fuse.datasets.dataset_utils import get_train_dataset_sf
 from sit_fuse.utils import read_yaml, get_output_shape
-from sit_fuse.compute_resources import apply_compute_limits, num_local_processes, get_strategy, training_checkpoint, accelerator_uses_gpu
+from local_launcher.cpus import apply_compute_limits, num_local_processes, get_strategy, training_checkpoint, accelerator_uses_gpu
 
 import wandb
 

@@ -3,7 +3,7 @@ from resource import *
 # Cap native thread pools (OpenMP/BLAS/MKL) *before* numpy/torch are imported
 # when run as a script. Library callers get the same limits via prep_model().
 if __name__ == '__main__':
-    from sit_fuse.compute_resources import limit_env_from_argv
+    from local_launcher.cpus import limit_env_from_argv
     limit_env_from_argv()
 
 import pytorch_lightning as pl
@@ -35,7 +35,7 @@ from sit_fuse.datasets.sf_dataset_conv import SFDatasetConv
 from sit_fuse.inference.geo_output import geo_output_enabled, resolve_reference, write_geotiff
 from sit_fuse.models.deep_cluster.heir_dc import Heir_DC
 from sit_fuse.utils import read_yaml
-from sit_fuse.compute_resources import apply_compute_limits, resolve_use_gpu, get_compute_conf
+from local_launcher.cpus import apply_compute_limits, resolve_use_gpu, get_compute_conf
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes
 
 from tqdm import tqdm

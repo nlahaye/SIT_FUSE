@@ -16,6 +16,7 @@ Basemap           Natural Earth coastline / borders / states (downloaded once, c
 """
 
 from __future__ import annotations
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 
 import json
 import logging
@@ -242,7 +243,7 @@ class HMSPolygons:
                 LOG.warning("HMS: %s not available (%s)", url, exc)
         g = None
         if f is not None:
-            g = gpd.read_file(f"zip://{f.resolve()}" if f.suffix == ".zip" else f)
+            g = gpd.read_file(f"zip://{_split_resolve(f)}" if f.suffix == ".zip" else f)
             if g.crs is None:
                 g = g.set_crs("EPSG:4326")
             g = g.to_crs("EPSG:4326")
@@ -520,7 +521,7 @@ def load_basemap(cache_dir: Path, bounds, layers=("coastline", "borders", "state
                 except Exception as exc:
                     LOG.warning("basemap %s unavailable (%s)", name, exc)
                     continue
-            src = f"zip://{f.resolve()}"
+            src = f"zip://{_split_resolve(f)}"
         g = gpd.read_file(src).to_crs("EPSG:4326")
         out[name] = g.clip(box(bounds[0] - 1, bounds[2] - 1, bounds[1] + 1, bounds[3] + 1))
     return out
