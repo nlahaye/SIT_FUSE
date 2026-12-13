@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.py diff=python
+*.ipynb -diff linguist-generated
+*.pdf binary
+*.png binary
+*.tif binary
+*.tiff binary
+*.zarr/** binary
+pixi.lock merge=binary linguist-language=YAML linguist-generated=true -diff

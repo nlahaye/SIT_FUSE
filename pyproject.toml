@@ -3,27 +3,41 @@ line-length = 88
 
 [project]
 name = "sit_fuse"
-dynamic = ["version"]
+version = "2.0.0"
+description = "Self-supervised multi-sensor fusion and segmentation for Earth observation"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE.txt"}
 dependencies = [
-    # Pinned after myoArmReachFixed-v0's observation dimension silently
-    # changed from 78 to 80 dims on an unpinned myosuite upgrade (surfaced
-    # as a cryptic Gibbs-sampling tensor-shape mismatch, not an install
-    # error -- see rtdbn.n_visible's fail-fast check in
-    # sit_fuse/train/pretrain_rtdbn.py). Every RTDBN/PLOS-track dataset and
-    # result in this repo was generated under these exact versions; bump
-    # deliberately and regenerate data if a newer version is ever needed,
-    # not by letting this float.
-    "myosuite==2.12.2",
-    "gymnasium==1.2.3",
+    "local-launcher>=1.0",
+    "pyyaml",
     "timeshap>=1.0.4",
     # Pinned <=0.42.1: newer shap renamed a private class timeshap depends on
     # (feedzai/timeshap #48/#56, unresolved as of Aug 2026).
     "shap<=0.42.1",
 ]
 
+[project.optional-dependencies]
+# RTDBN / PLOS biomechanics track only. Pinned after myoArmReachFixed-v0's observation dimension silently
+# changed from 78 to 80 dims on an unpinned myosuite upgrade (surfaced as a cryptic Gibbs-sampling tensor-shape
+# mismatch, not an install error -- see rtdbn.n_visible's fail-fast check in sit_fuse/train/pretrain_rtdbn.py).
+# Every RTDBN/PLOS-track dataset and result was generated under these exact versions; bump deliberately.
+rtdbn-biomech = ["myosuite==2.12.2", "gymnasium==1.2.3"]
+test = ["pytest"]
+
+[project.urls]
+Repository = "https://github.com/nlahaye/SIT_FUSE"
+Documentation = "https://github.com/nlahaye/sitfuse-docs"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml", "*.yml", "*.json", "*.csv", "*.txt"]
 
 [build-system]
-requires = ["setuptools>=43.0.0"]
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
-
+[tool.pytest.ini_options]
+testpaths = ["tests"]

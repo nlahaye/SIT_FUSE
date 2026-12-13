@@ -1,0 +1,20 @@
+# pre-commit install   (runs on staged files only, so legacy code is not reformatted wholesale)
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=5000"]
+      - id: check-merge-conflict
+      - id: check-symlinks          # compatibility symlinks into sibling repos must resolve
+      - id: destroyed-symlinks
+      - id: check-yaml
+        args: ["--unsafe"]          # syntax only; configs use custom tags
+      - id: check-toml
+      - id: debug-statements
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      - id: ruff
+        # errors only (syntax, undefined names); style rules can be tightened per directory later
+        args: ["--select", "E9,F63,F7,F82", "--no-fix"]

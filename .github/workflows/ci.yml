@@ -1,0 +1,36 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: SIT_FUSE}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/local-launcher, path: local-launcher}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/eo-data-pull, path: eo-data-pull}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/sitfuse-habs, path: sitfuse-habs}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/sitfuse-firesmoke, path: sitfuse-firesmoke}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/sitfuse-fiftyone, path: sitfuse-fiftyone}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/sitfuse-microscopy, path: sitfuse-microscopy}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/naturenet-marine-studies, path: naturenet-marine-studies}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: syntax / undefined names
+        run: pip install ruff && ruff check --select E9,F63,F7,F82 --no-fix SIT_FUSE
+
+      - name: layout (siblings, symlinks, shims)
+        run: |
+          pip install pyyaml pytest
+          pip install --no-deps -e local-launcher -e eo-data-pull -e sitfuse-habs -e sitfuse-firesmoke
+          pip install --no-deps -e SIT_FUSE
+          python SIT_FUSE/tools/check_split.py
+      - name: launcher shim tests
+        run: python -m pytest -q SIT_FUSE/tests/test_local_launcher_shim.py
+
