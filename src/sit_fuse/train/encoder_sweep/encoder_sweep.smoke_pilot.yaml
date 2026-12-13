@@ -189,11 +189,13 @@ arms:
           stratify_data: {kmeans: false}
       cluster: {fusion_dim: 900}
   byol:
+    skip_sensors: [goes]
     kind: retrain
     model_overrides:
       encoder_type: byol
       data: {tile: true}
       byol:
+        skip_sensors: [goes]      
         model_type: GCN
         hidden_layer: layer4
         hidden_layer_instance: layer4

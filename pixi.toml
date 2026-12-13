@@ -32,6 +32,8 @@ joblib = "*"
 threadpoolctl = "*"
 numba = "*"
 
+earthaccess = "*"
+
 # Geospatial / scientific I/O
 gdal = "*"                    # osgeo bindings (61 files)
 libgdal-hdf4 = "*"
@@ -96,7 +98,7 @@ claymodel = { git = "https://github.com/Clay-foundation/model", branch = "main" 
 ijepa = { git = "https://github.com/nlahaye/I-JEPA", branch = "main" }
 # SIT-FUSE itself (pulls myosuite, gymnasium, timeshap, shap from pyproject.toml)
 sit_fuse = { path = ".", editable = true }
-
+#naturenet   = { path = "../NatureNet", editable = true, extras = ["terrestrial"] }
 # ---------------------------------------------------------------- torch per platform
 [target.linux-64-cuda.dependencies]
 pytorch-gpu   = "*"
