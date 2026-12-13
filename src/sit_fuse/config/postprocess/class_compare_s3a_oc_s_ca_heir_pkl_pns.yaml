@@ -1,13 +1,1 @@
-
-
-
-
-
-dbf_list: [[
-'/data/nlahaye/output/Learnergy/S3A_S_CA/tiered_hab_pns_hist_dict.pkl'
-]]
-dbf: True
-dbf_percentage_thresh: 0.51
-
-
-
+../../../../../sitfuse-habs/configs/postprocess/class_compare_s3a_oc_s_ca_heir_pkl_pns.yaml

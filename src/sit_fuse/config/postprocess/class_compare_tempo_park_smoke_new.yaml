@@ -1,7 +1,1 @@
-dbf: true
-dbf_list:
-- - /data/nlahaye/output/Learnergy/SF_TEMPO_PARK/SMOKE_hist_dict.pkl
-dbf_percentage_thresh: 0.8
-
-
-
+../../../../../sitfuse-firesmoke/configs/postprocess/class_compare_tempo_park_smoke_new.yaml

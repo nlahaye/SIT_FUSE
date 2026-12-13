@@ -1,4 +1,1 @@
-dbf: true
-dbf_list:
-- - /mnt/data1/HAB_MODEL_WEIGHTS/OC_SIF_HABs_2025//AQUA_MODIS_no_trop/tiered_hab_total_phytoplankton_no_heir_hist_dict.pkl
-dbf_percentage_thresh: 0.51
+../../../../../sitfuse-habs/configs/postprocess/class_compare_modis_oc.yaml
