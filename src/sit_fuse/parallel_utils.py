@@ -28,7 +28,7 @@ from pathlib import Path
 
 def _resolve(spec, available=None):
     try:
-        from sit_fuse.compute_resources import available_cpus, resolve_num_threads
+        from local_launcher.cpus import available_cpus, resolve_num_threads
     except Exception:  # noqa: BLE001  (standalone use)
         def available_cpus():
             try:
@@ -71,7 +71,7 @@ def setup_compute(cfg=None, num_threads=None, workers=None, verbose=False):
     """
     n = None
     try:
-        from sit_fuse.compute_resources import apply_compute_limits
+        from local_launcher.cpus import apply_compute_limits
         n = apply_compute_limits(cfg, num_threads=num_threads, verbose=verbose)
     except ImportError:
         pass

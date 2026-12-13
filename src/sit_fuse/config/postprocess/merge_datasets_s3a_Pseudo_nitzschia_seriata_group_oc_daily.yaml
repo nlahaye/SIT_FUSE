@@ -1,10 +1,1 @@
-fname_str: DAY.pseudo_nitzschia_seriata_bloom.tif
-gen_daily: true
-gen_monthly: false
-input_paths:
-- ''
-- ''
-- /mnt/data1/HAB_COMBINED_2024_2025_SPLIT/S3A_OLCI_no_trop
-num_classes: 6
-out_dir: /mnt/data1/HAB_COMBINED_2024_2025_SPLIT/MERGED_TEST_FULL_2/S3A_OLCI_ERRNT
-re_index: 3
+../../../../../sitfuse-habs/configs/postprocess/merge_datasets_s3a_Pseudo_nitzschia_seriata_group_oc_daily.yaml

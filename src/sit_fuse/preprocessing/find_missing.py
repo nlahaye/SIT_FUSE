@@ -1,29 +1,9 @@
-import datetime
-import os
+"""Moved: this module now lives in `eo_data_pull.find_missing` (eo-data-pull repository).
 
-#input_init = "/data/nlahaye/remoteSensing/Multi_Year_WQ/SNPP_VIIRS."
-#input_end = ".L3m.DAY.RRS.angstrom.4km.nc"
+Compatibility forwarder so existing imports, `python -m sit_fuse.preprocessing.find_missing` and `python <this file>` keep working
+(including launcher plans whose command strings, and therefore done-marker hashes, must not change).
+Scheduled for removal in SIT-FUSE 3.0; new code should import `eo_data_pull.find_missing`.
+"""
+from sit_fuse._compat import forward
 
-input_init = "/data/nlahaye/remoteSensing/TROPOMI_MODIS_HAB/TROPO_redSIF_"
-input_end = "_ungridded.nc"
-
-trop_init = "/data/nlahaye/remoteSensing/TROPOMI_MODIS_HAB/TROPO_redSIF_"
-trop_end = "_ungridded.nc"
-
-
-
-date_start = datetime.datetime.strptime("20180601", "%Y%m%d")
-date_end = datetime.datetime.strptime("20191231", "%Y%m%d")
-
-while date_start <= date_end:
-    fname = input_init + date_start.strftime("%Y-%m-%d") + input_end #date_start.strftime("%Y%m%d") + input_end 
-    
-    if not os.path.exists(fname) or not os.path.isfile(fname):
-        print(input_init + date_start.strftime("%Y-%m-%d") + input_end)
-        #print("https://oceandata.sci.gsfc.nasa.gov/cgi/getfile/" + os.path.basename(fname))
-
-    #print("[\"" + input_init + date_start.strftime("%Y%m%d") + input_end + "\",\"" + trop_init + date_start.strftime("%Y-%m-%d") + trop_end + "\"],")
-    date_start = date_start + datetime.timedelta(days=1) 
-
-
-
+forward(__name__, "eo_data_pull.find_missing")

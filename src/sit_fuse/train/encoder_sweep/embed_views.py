@@ -34,7 +34,7 @@ R_EARTH = 6371.0088
 
 
 def _sf_yaml(path):
-    from sit_fuse.compute_resources import apply_compute_limits
+    from local_launcher.cpus import apply_compute_limits
     from sit_fuse.train.classifier_utils import load_yaml
     y = load_yaml(path)
     apply_compute_limits(y)
@@ -111,7 +111,7 @@ def _unreadable(e):
 def cmd_export(a):
     from sit_fuse.datasets.dataset_utils import get_prediction_dataset
     from sit_fuse.inference.generate_output import prep_model
-    from sit_fuse.pipelines.habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
+    from sitfuse_habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
     sf_yaml = _sf_yaml(a.yaml)
     _use_trained_scaler(sf_yaml)
     tiled = bool(sf_yaml["data"].get("tile", False))
@@ -226,7 +226,7 @@ def cmd_pair(a):
     if a.rep_taxonomy:
         sys.path.insert(0, a.rep_taxonomy)
     from reptaxonomy.intercompare.paired_views import save_bundle
-    from sit_fuse.pipelines.habs.followon.embed_views import block_groups
+    from sitfuse_habs.followon.embed_views import block_groups
     views = {n: load_view(d, n) for n, d in (s.split("=", 1) for s in a.view)}
     common = None
     for v in views.values():
@@ -289,9 +289,9 @@ def cmd_cost(a):
     import torch
     from sit_fuse.datasets.dataset_utils import get_prediction_dataset
     from sit_fuse.inference.generate_output import prep_model
-    from sit_fuse.pipelines.habs.followon.encoder_cost import _encoder_part, _flops, _params
-    from sit_fuse.pipelines.habs.hab_inference_pipeline import _device
-    from sit_fuse.pipelines.habs.uq.hab_head_export import _embed
+    from sitfuse_habs.followon.encoder_cost import _encoder_part, _flops, _params
+    from sitfuse_habs.hab_inference_pipeline import _device
+    from sitfuse_habs.uq.hab_head_export import _embed
     sf_yaml = _sf_yaml(a.yaml)
     _use_trained_scaler(sf_yaml)
     tiled = bool(sf_yaml["data"].get("tile", False))

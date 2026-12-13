@@ -46,6 +46,7 @@ CHANGES_UQ_PARALLEL.md). Finished jobs are skipped through the launcher markers,
 rerun at any time; `stages:` restricts the plan (dependencies on omitted stages are assumed satisfied).
 See uq_parallel.example.yaml for the YAML keys.
 """
+from local_launcher.paths import split_resolve as _split_resolve  # noqa: E402  does not follow split-compatibility symlinks
 import argparse
 import os
 import shlex
@@ -216,7 +217,7 @@ def _check_fusion_sources(fname, fcfg_path, after_uq):
             continue
         uq = _read(after_uq[pipe])
         want = Path((uq.get("geo_export") or {}).get("output_dir", Path(uq["output_dir"]) / "geo"))
-        if Path(src["geo_dir"]).resolve() != want.resolve():
+        if _split_resolve(Path(src["geo_dir"])) != _split_resolve(want):
             msgs.append(f"  WARNING fusion {fname}: sources.{key}.geo_dir = {src['geo_dir']} but pipeline {pipe} "
                         f"writes its geo products to {want}")
     return msgs
@@ -270,7 +271,7 @@ def extra_jobs(specs, J, pipes, tok, ab, train_dir, py, stages):
 
 def build_plan(cfg, base_dir, resume=None):
     def ab(p):
-        return str(p if os.path.isabs(str(p)) else (base_dir / p).resolve())
+        return str(p if os.path.isabs(str(p)) else _split_resolve(base_dir / p))
 
     stages = set(cfg.get("stages") or STAGES)
     bad = stages - set(STAGES)
@@ -438,7 +439,7 @@ def main(argv=None):
     extra = argv[argv.index("--") + 1:] if "--" in argv else []     # after --: passed to `local_launcher run`
     a = ap.parse_args(argv[:len(argv) - len(extra) - (1 if "--" in argv else 0)])
     cfg = _read(a.yaml_config)
-    base = a.yaml_config.resolve().parent
+    base = _split_resolve(a.yaml_config).parent
     plan, report = build_plan(cfg, base, False if a.no_resume else None)
     if report:
         print("existing outputs (done = skipped; launcher markers handle the rest):\n" + "\n".join(report))
@@ -447,7 +448,7 @@ def main(argv=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(yaml.safe_dump(plan, sort_keys=False, width=200))
     try:                                                   # cases / grid expanded as the launcher does
-        from sit_fuse.local_launcher import _expand_params
+        from local_launcher.launcher import _expand_params
         n = sum(len(list(_expand_params(j))) for j in plan["jobs"])
     except Exception:  # noqa: BLE001
         n = sum(len(j.get("cases") or [0]) for j in plan["jobs"])

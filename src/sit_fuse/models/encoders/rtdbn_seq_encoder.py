@@ -169,7 +169,7 @@ def pretrain_RTDBN(yml_conf, dataset):
     """Layer-wise RT-DBN pretraining on SFDataModule rows; writes <encoder_dir>/rtdbn.ckpt."""
     import pytorch_lightning as pl
     from pytorch_lightning.callbacks import LearningRateMonitor, ModelSummary
-    from sit_fuse.compute_resources import get_strategy, training_checkpoint
+    from local_launcher.cpus import get_strategy, training_checkpoint
 
     dataset.setup()
     rtdbn = build_rtdbn(yml_conf, step_visible(yml_conf, int(dataset.n_visible)))

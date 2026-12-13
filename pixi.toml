@@ -21,7 +21,7 @@ platforms = [
 # 3.11: shap<=0.42.1 (pinned in pyproject.toml) has no cp312 builds on PyPI or conda-forge.
 python = "3.11.*"
 pip = "*"
-numpy = ">=2"          # matches the validated env; relax once code is NumPy-2 checked
+numpy = ">=2"          # matches the validated env
 scipy = "*"
 pandas = "*"
 pyarrow = "*"
@@ -94,8 +94,14 @@ segmentation = { git = "https://github.com/nlahaye/pytorch-segmentation", branch
 claymodel = { git = "https://github.com/Clay-foundation/model", branch = "main" }      # see clay_segmentor.py import fix
 # I-JEPA: requires the pyproject.toml from ijepa_fork/ to be pushed to nlahaye/I-JEPA (main)
 ijepa = { git = "https://github.com/nlahaye/I-JEPA", branch = "main" }
-# SIT-FUSE itself (pulls myosuite, gymnasium, timeshap, shap from pyproject.toml)
-sit_fuse = { path = ".", editable = true }
+# SIT-FUSE itself (timeshap, shap; myosuite/gymnasium via the rtdbn-biomech extra)
+sit_fuse = { path = ".", editable = true, extras = ["rtdbn-biomech"] }
+# Sibling repositories of the 2026-12 split (checked out next to SIT_FUSE; see README "Layout").
+# Pin to tags once published, e.g. local-launcher = { git = "https://github.com/nlahaye/local-launcher", tag = "v1.0.0" }
+local-launcher = { path = "../local-launcher", editable = true }
+eo-data-pull = { path = "../eo-data-pull", editable = true }
+sitfuse-habs = { path = "../sitfuse-habs", editable = true }
+sitfuse-firesmoke = { path = "../sitfuse-firesmoke", editable = true }
 
 # ---------------------------------------------------------------- torch per platform
 [target.linux-64-cuda.dependencies]
@@ -137,20 +143,19 @@ healpy = "*"
 opencv = "<5"                 # fiftyone requires opencv-python-headless<5
 [feature.viz.pypi-dependencies]
 fiftyone = "*"
+sitfuse-fiftyone = { path = "../sitfuse-fiftyone", editable = true }
 
 # NatureNet environment pipeline (naturenet.environment: cmems_env scenes, static layers, land jitter,
 # movement preprocessing, sample_env_inputs, seascapes; models.feature_rep.env_data_format).
 # Everything else it needs (xarray, dask, zarr<3, rasterio, gdal, scipy, opencv, boto3, ...) is in the base.
 [feature.naturenet.dependencies]
-copernicusmarine = ">=2.1"    # Copernicus Marine Toolbox 2.x (lazy ARCO open_dataset); numpy<2 above caps it at 2.3/2.4
+copernicusmarine = ">=2.1"    # Copernicus Marine Toolbox 2.x (lazy ARCO open_dataset)
 sparse = "*"                  # pydata sparse: movement grids / transition counts
 numcodecs = "*"               # Blosc zstd for the scene zarrs (installed with zarr; listed because it is imported)
 python-dateutil = "*"
 h5netcdf = "*"
 # ssm fork (NatureNet ARHMM / SWIRL): runtime dep from conda, and the C++ compiler for its Cython extension.
-# The fork's pyproject.toml builds ssm.cstats in an isolated env against NumPy 2, which also runs on the
-# NumPy 1.x pinned above. (A build against the env's NumPy 1.x would be cached by commit and then fail to
-# import in any NumPy-2 env: "numpy.core.multiarray failed to import".)
+# The fork's pyproject.toml builds ssm.cstats in an isolated env against NumPy 2 (the base pins numpy>=2).
 autograd = "*"
 cxx-compiler = "*"
 [feature.naturenet.pypi-dependencies]
@@ -169,14 +174,14 @@ PYTHONNOUSERSITE = "1"        # ignore ~/.local site-packages (e.g. an ssm or nu
 # JAX stack (NatureNet IRL: HIQL / HIAVI / SWIRL, multi-agent), from PyPI. The conda-forge CUDA jaxlib builds
 # that accept numpy<2 pin older CUDA / cuDNN and pull pytorch-gpu back to 2.7; jax[cuda12] brings its own CUDA
 # runtime wheels (nvidia-*-cu12, incl. ptxas), independent of the conda CUDA used by torch. optax is from PyPI too,
-# so it does not pull a second (conda) jax. Locks to jax 0.7.1 (the last jax that accepts numpy<2).
+# so it does not pull a second (conda) jax.
 [feature.naturenet.target.linux-64-cuda.pypi-dependencies]
 jax = { version = "*", extras = ["cuda12"] }
 optax = "*"
 [feature.naturenet.target.linux-64-cpu.pypi-dependencies]
 jax = "*"
 optax = "*"
-# ARM64 + NVIDIA (DGX Spark): CPU jax. jax[cuda13] needs numpy >= 2 (see the numpy pin above).
+# ARM64 + NVIDIA (DGX Spark): CPU jax (jax[cuda13] not validated here yet).
 [feature.naturenet.target.linux-aarch64-cuda.pypi-dependencies]
 jax = "*"
 optax = "*"
@@ -212,4 +217,6 @@ ssm-check = { cmd = "python -c \"import sys, numpy; print('python', sys.executab
 jax-check = { cmd = "python -c \"import jax, jax.numpy as jnp, optax; print('jax', jax.__version__, 'optax', optax.__version__, 'devices', jax.devices()); x=jnp.ones((2048,2048)); print('matmul ok', float((x@x).mean()))\"" }
 cmems-env = { cmd = "python -m naturenet.environment.cmems_env.pipeline" }   # pixi run cmems-env all --config <yaml>
 infer = { cmd = "python src/sit_fuse/inference/generate_output.py" }
+launch = { cmd = "python -m local_launcher" }        # pixi run launch run|status|list <plan.yaml>
+check-split = { cmd = "python tools/check_split.py" }  # sibling repos, symlinks, shims
 train-dc = { cmd = "python src/sit_fuse/train/train_heirarchichal_deep_cluster.py" }

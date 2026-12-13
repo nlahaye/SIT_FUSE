@@ -1,3 +1,0 @@
-conda env export | cut -f 1 -d '=' > docs/environment.yaml 
-
-

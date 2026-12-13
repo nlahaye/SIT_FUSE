@@ -1,19 +1,9 @@
-from DatasetImporter import CSVImageClassificationDatasetImporter
+"""Moved: this module now lives in `sitfuse_fiftyone.test_import` (sitfuse-fiftyone repository).
 
-import fiftyone as fo
+Compatibility forwarder so existing imports, `python -m sit_fuse.viz.FiftyOne.test_import` and `python <this file>` keep working
+(including launcher plans whose command strings, and therefore done-marker hashes, must not change).
+Scheduled for removal in SIT-FUSE 3.0; new code should import `sitfuse_fiftyone.test_import`.
+"""
+from sit_fuse._compat import forward
 
-# Import the dataset
-
-dataset_dir = "/data/nlahaye/output/Learnergy/GENETICS_POC_COMBINED/"
-
-print("Importing dataset from '%s'" % dataset_dir)
-importer = CSVImageClassificationDatasetImporter(dataset_dir)
-dataset = fo.Dataset.from_importer(importer)
-
-# Print summary information about the dataset
-print(dataset)
-
-# Print a sample
-print(dataset.first())
-
-
+forward(__name__, "sitfuse_fiftyone.test_import")

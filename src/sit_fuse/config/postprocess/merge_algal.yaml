@@ -1,11 +1,1 @@
-
-input_paths: ["/data/nlahaye/output/Learnergy/DBN_MOD_TROP_AUTO_CLUST_4_PAD/", "/data/nlahaye/output/Learnergy/DBN_MOD_TROP_AUTO_CLUST_TROP_ONLY_4_PAD/", "/data/nlahaye/output/Learnergy/DBN_MOD_TROP_AUTO_CLUST_MODIS_ONLY_4_PAD/"]
- 
-fname_str: "karenia_brevis_bloom.tif"
-out_dir: "/data/nlahaye/output/MERGED_ALGAL_011824/"
-num_classes: 9
-
-
-gen_daily: true
-gen_monthly: false
-
+../../../../../sitfuse-habs/configs/postprocess/merge_algal.yaml

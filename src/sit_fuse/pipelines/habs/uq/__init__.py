@@ -1,4 +1,3 @@
-"""Probabilistic / UQ products, evaluation and multi-sensor fusion for SIT-FUSE HAB products.
-
-Builds on sit_fuse.train.sf_uq_utils (fire/smoke UQ) and the HAB post-inference pipeline.
-"""
+"""Moved: this package now lives in `sitfuse_habs.uq` (sitfuse-habs repository). Compatibility package; the
+submodules in this directory forward to their new locations. Scheduled for removal in SIT-FUSE 3.0."""
+from sitfuse_habs.uq import *  # noqa: F401,F403

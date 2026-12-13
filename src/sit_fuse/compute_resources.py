@@ -46,88 +46,11 @@ NOTE: this module deliberately imports nothing heavy at module level so that
 import os
 import sys
 
-PRESETS = {
-    "low": 0.25,
-    "med": 0.5,
-    "medium": 0.5,
-    "high": 0.75,
-    "max": 1.0,
-    "all": 1.0,
-}
-
-# Env vars read by native thread pools when the library is first loaded.
-_THREAD_ENV_VARS = (
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "BLIS_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-    "NUMEXPR_MAX_THREADS",
-    "NUMBA_NUM_THREADS",
-    "GDAL_NUM_THREADS",
-    "LOKY_MAX_CPU_COUNT",   # joblib/sklearn n_jobs=-1 (e.g. RandomForest) resolves to this
-)
+# CPU presets and thread-count resolution are shared with the job launcher (local-launcher package,
+# local_launcher/cpus.py, verbatim the code that used to be here).
+from local_launcher.cpus import PRESETS, _THREAD_ENV_VARS, available_cpus, resolve_num_threads  # noqa: E402,F401
 
 _STATE = {"applied": None, "threadpool_limiter": None, "cudnn_checked": False}
-
-
-def available_cpus():
-    """CPUs this process may actually use (affinity mask / SLURM cpuset / cgroup quota)."""
-    try:
-        n = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        n = os.cpu_count() or 1
-
-    # cgroup v2 CPU quota (containers, k8s, some HPC schedulers)
-    try:
-        with open("/sys/fs/cgroup/cpu.max") as f:
-            quota, period = f.read().split()[:2]
-        if quota != "max":
-            n = min(n, max(1, int(int(quota) // int(period))))
-    except (OSError, ValueError):
-        pass
-
-    slurm = os.environ.get("SLURM_CPUS_PER_TASK")
-    if slurm and slurm.isdigit():
-        n = min(n, int(slurm))
-    return max(1, n)
-
-
-def resolve_num_threads(spec, available=None):
-    """Turn a user spec into an int thread count, or None (= no limit)."""
-    if available is None:
-        available = available_cpus()
-    if spec is None:
-        return None
-    if isinstance(spec, bool):
-        raise ValueError("compute.num_threads must not be a boolean")
-
-    if isinstance(spec, str):
-        s = spec.strip().lower()
-        if s in ("", "none", "null", "auto", "unlimited"):
-            return None
-        if s in PRESETS:
-            spec = PRESETS[s]
-        else:
-            try:
-                spec = float(s) if "." in s else int(s)
-            except ValueError:
-                raise ValueError(
-                    "Unrecognized compute.num_threads %r; use an int, a fraction, "
-                    "or one of %s" % (spec, sorted(PRESETS)))
-
-    if isinstance(spec, float):
-        if not 0.0 < spec <= 1.0:
-            raise ValueError("Fractional compute.num_threads must be in (0, 1]")
-        n = int(round(spec * available))
-    else:
-        n = int(spec)
-        if n == 0:
-            return None
-        if n < 0:  # all but |n|
-            n = available + n
-    return max(1, min(n, available))
 
 
 def _set_env(n):

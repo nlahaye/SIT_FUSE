@@ -1019,7 +1019,7 @@ def data_prep_outside(yml_fpath):
 	"""
 	#Translate config to dictionary 
 	yml_conf = read_yaml(yml_fpath)
-	from sit_fuse.compute_resources import apply_compute_limits
+	from local_launcher.cpus import apply_compute_limits
 	apply_compute_limits(yml_conf)
 
 	run_data_prep(yml_conf)        
