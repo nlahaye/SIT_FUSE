@@ -646,10 +646,12 @@ def _read_window(ref, rows, cols):
 def _oc_geo_1d(filename, **kwargs):
     """1-D lat and lon exactly as read_oc_geo computes them before building the 2-D grid."""
     vrs = ["lat", "lon"]
-    if "PACE" not in filename:
+    # PACE naming also for files in the PACE layout under another prefix (followon.emit_l2 EMIT.*),
+    # selected by an explicit pace_product
+    if "PACE" not in filename and "pace_product" not in kwargs:
         stem = "RRS.Rrs_445" if "JPSS" in filename else "RRS.Rrs_443"
         base = f"{filename}{stem}.4km"
-    else:  # PACE has its own naming convention (pace_product / pace_res: e.g. gridded L2 at 1km)
+    else:  # PACE has its own naming convention (pace_product / pace_res: e.g. gridded L2 at 1km, EMIT)
         base = f"{filename}{kwargs.get('pace_product', 'AOP.V3_2')}.{kwargs.get('pace_res', '4km')}"
 
     flename = base + ".nc"
@@ -2988,6 +2990,12 @@ def read_annotation(ann_file):
 
 
 def get_read_func(data_reader):
+    # "package.module:function" resolves a reader defined outside core (e.g. a task repo such as sitfuse_habs),
+    # so task-specific readers never need a core import of the task package
+    if isinstance(data_reader, str) and ":" in data_reader:
+        import importlib
+        mod, fn = data_reader.split(":", 1)
+        return getattr(importlib.import_module(mod), fn)
     if data_reader == "temporal_stack":
         from sit_fuse.datasets.temporal_stack import read_temporal_stack
         return read_temporal_stack
