@@ -12,6 +12,13 @@ Per pixel:
     observation on the current day (``require_current``) or fewer than
     ``min_valid_days`` valid days in the window.
 
+Summary mode (``summary: true``, daily stacks only): instead of the L-day stack, per base band b
+  [current, window mean, window std, window slope (per day)]  over the valid days of the window (no gap filling),
+then two pixel channels: fraction of valid days and days since the previous valid observation before the current
+day (L when none). (4 B + 2, H, W): a fixed, small input for per-pixel encoders (DBN, PCA) whatever L is, without
+the forward-filled duplicates of the stack mode. Validity rules (require_current, min_valid_days) as below; std
+and slope are 0 with fewer than 2 valid days.
+
 So the scene keeps the valid-pixel support of the current day, and the pixel + neighbourhood
 windows SFDataset extracts (pixel_padding) carry the same spatial context as the DBN input.
 
@@ -21,6 +28,7 @@ reader_kwargs (data.reader_kwargs with data.reader_type: temporal_stack):
   min_valid_days    minimum valid days per pixel (default 3)
   require_current   current-day observation required (default True)
   add_age           append the days-since-observation channel (default True)
+  summary           window summary instead of the stack (default False; see above)
   date_regex        regex with one group for the YYYYMMDD date (default r"\\.(\\d{8})\\.")
   cache_days        per-process cache of single-day reads (default 4096)
   valid_range       [min, max] of valid base-reader values (default [-30000, 64000000],
@@ -68,7 +76,7 @@ FILL = -999999.0
 _CACHE: "OrderedDict[str, np.ndarray | None]" = OrderedDict()
 _LOCK = threading.Lock()
 
-_OWN_KEYS = ("base_reader", "temporal_days", "min_valid_days", "require_current", "add_age",
+_OWN_KEYS = ("base_reader", "temporal_days", "min_valid_days", "require_current", "add_age", "summary",
              "date_regex", "cache_days", "valid_range",
              "temporal_steps", "step_minutes", "tolerance_minutes", "min_valid_steps", "time_regex", "time_format",
              "neighbor_glob", "neighbor_dirs", "exclude_dates", "delete_chans", "base_chan_dim", "cache_steps")
@@ -153,6 +161,8 @@ def read_temporal_stack(filename, **kwargs):
     with np.errstate(invalid="ignore"):
         stack[~np.isfinite(stack) | (stack < vmin) | (stack > vmax)] = np.nan
     valid = np.all(np.isfinite(stack), axis=1)            # (L, H, W): every band valid that day
+    if kw.get("summary", False):
+        return _summary(stack, valid, min_valid, require_current)
 
     # source index of the observation used at each slot (forward fill, then back fill)
     tix = np.arange(L)[:, None, None]
@@ -177,6 +187,40 @@ def read_temporal_stack(filename, **kwargs):
     out[:, :, ~keep] = FILL
     out[~np.isfinite(out)] = FILL
     return out.reshape(L * out.shape[1], H, W)
+
+
+def _summary(stack, valid, min_valid, require_current):
+    """(4 B + 2, H, W): per band current / mean / std / slope over the valid days, valid fraction, age."""
+    L, B, H, W = stack.shape
+    v = valid[:, None].astype(np.float32)                 # (L, 1, H, W)
+    n = valid.sum(0).astype(np.float32)                   # (H, W)
+    x = np.where(valid[:, None], stack, 0.0)
+    nn = np.maximum(n, 1.0)
+    mean = x.sum(0) / nn
+    dev = np.where(valid[:, None], stack - mean[None], 0.0)
+    std = np.sqrt((dev ** 2).sum(0) / nn)
+    t = np.arange(L, dtype=np.float32)[:, None, None, None]
+    tm = (t * v).sum(0) / nn                               # mean day index of the valid days
+    tc = np.where(valid[:, None], t - tm[None], 0.0)
+    sxx = (tc ** 2).sum(0)
+    slope = np.where(sxx > 0, (tc * dev).sum(0) / np.maximum(sxx, 1e-12), 0.0)
+    std = np.where(n[None] >= 2, std, 0.0)
+    cur = stack[-1]
+    prev = valid[:-1]
+    last = np.where(prev.any(0), (L - 1) - (L - 2 - np.argmax(prev[::-1], axis=0)), L).astype(np.float32) \
+        if L > 1 else np.full((H, W), 1.0, np.float32)
+    # last = days between the current day and the most recent earlier valid day
+    out = np.concatenate([cur, mean, std, slope, (n / L)[None], last[None]], axis=0).astype(np.float32)
+    order = np.concatenate([np.arange(B) * 4 + j for j in range(4)])  # band-major: b0 cur, mean, std, slope, b1 ...
+    out_b = np.empty_like(out)
+    out_b[:4 * B][order] = out[:4 * B]
+    out_b[4 * B:] = out[4 * B:]
+    keep = n >= min_valid
+    if require_current:
+        keep &= valid[-1]
+    out_b[:, ~keep] = FILL
+    out_b[~np.isfinite(out_b)] = FILL
+    return out_b
 
 
 def clear_cache():
