@@ -37,6 +37,11 @@ Arm kinds
               train_heirarchichal_deep_cluster under the run_ledger meter
   external    an already trained SIT-FUSE model YAML (model_yaml per sensor); head export only
 
+Per-arm sensors: arms.<arm>.skip_sensors: [goes] (or arms.<arm>.sensors: [tempo]) drops that arm x sensor from every
+stage (training, heads, UQ, physical analysis, embeddings, bench); per-sensor comparisons use the remaining arms and
+cross-sensor views use only arms present on both sensors. The baseline arm cannot skip a sensor. With no restriction
+the plan is unchanged, so existing done-markers stay valid.
+
 Sequence arms (retrain with model_overrides.data.reader_type: temporal_stack, e.g. rtdbn): the input is the current
 scan plus the previous scans of the same footprint (arms.<arm>.temporal, sensors.<s>.temporal_stack); the planner
 wraps the base reader, moves delete_chans into the reader and sets number_channels / chan_dim / valid range and
@@ -251,6 +256,10 @@ class Sweep:
         self.arms = {k: dict(v or {}) for k, v in (r.get("arms") or {}).items() if (v or {}).get("enabled", True)}
         self.sensors = {k: dict(v) for k, v in (r.get("sensors") or {}).items() if v.get("enabled", True)}
         self.baseline = r.get("baseline_arm", "dbn_prod")
+        for k, v in self.arms.items():                    # per-arm sensor restriction (arms.<arm>.skip_sensors / sensors)
+            bad = set(v.get("skip_sensors") or []) | (set(self.sensors) - set(v["sensors"]) if v.get("sensors") else set())
+            if k == self.baseline and bad & set(self.sensors):
+                raise ValueError(f"baseline arm {k} cannot skip sensors {sorted(bad & set(self.sensors))}")
         self.state = Path(r.get("launcher", {}).get("state_dir") or self.root / "launch")
         self.report = []
         self._bad = []                                    # unreadable inputs dropped for the current arm/sensor
@@ -279,6 +288,15 @@ class Sweep:
 
     def layers_dir(self, s, p):
         return self.root / "analysis" / f"{s}_{p}" / "layers"
+
+    def skips(self, arm, s):
+        """True if arm is restricted away from sensor s (arms.<arm>.skip_sensors: [s], or arms.<arm>.sensors without s)."""
+        A = self.arms[arm]
+        return s in (A.get("skip_sensors") or []) or (bool(A.get("sensors")) and s not in A["sensors"])
+
+    def arms_for(self, *ss):
+        """Enabled arms that run on every sensor in ss (all arms when ss is empty)."""
+        return [a for a in self.arms if not any(self.skips(a, s) for s in ss)]
 
     def kind(self, arm):
         return self.arms[arm].get("kind", "retrain")
@@ -799,13 +817,13 @@ class Sweep:
                                   "prov0": self.tok("pull", s, day), "prov1": self.tok("data", s)})
                     pcpus = max(pcpus, int(D.get("cpus", 10)))
                 pulls += mine
-                if todo and any(self.kind(a) == "retrain" for a in self.arms):
+                if todo and any(self.kind(a) == "retrain" for a in self.arms_for(s)):
                     refresh.append({"sensor": s, "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep refresh-train "
                                     f"{q(str(self.path))} --sensor {s}",
                                     "need0": self.tok("data", s), "prov0": self.tok("data_ready", s)})
                     ready[s] = self.tok("data_ready", s)
             slots = int((R.get("train") or {}).get("max_concurrent", {}).get(s, 8))
-            for arm in self.arms:
+            for arm in self.arms_for(s):
                 kind = self.kind(arm)
                 hd = self.heads(arm, s)
                 entries, seen = [], set()
@@ -943,7 +961,7 @@ class Sweep:
                               "prov0": self.tok("layers", s, p)})
                 adir = self.root / "analysis" / f"{s}_{p}"
                 specs = []
-                for arm in self.arms:
+                for arm in self.arms_for(s):
                     sf = str(adir / "samples" / f"{arm}.{model}.parquet")
                     specs.append(f"{arm}={sf}")
                     samp.append({"arm": arm, "sensor": s, "product": p, "pipe": f"{arm}__{s}_{p}",
@@ -992,7 +1010,7 @@ class Sweep:
                 p = ep
                 ld = self.layers_dir(s, p)
                 ed = self.root / "embeddings" / f"{s}{sfx}"
-                for arm in self.arms:
+                for arm in self.arms_for(s):
                     fin = str(self.pdir(arm, s, p) / "matchups.yaml")
                     emb.append({"arm": arm, "sensor": s, "product": p,
                                 "run": f"{cd}{q(self.py)} -m {MOD}.embed_views export -y {q(self.model_yaml(arm, s))} "
@@ -1019,7 +1037,7 @@ class Sweep:
                                              f"--exclusive -- {q(self.py)} -m {MOD}.plan_encoder_sweep export-shard --force "
                                              f"--cfg {q(bc)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
                                       "need0": self.tok("check", arm, s, p)})
-                views = " ".join(f"--view {arm}_{s}={q(str(ed))}" for arm in self.arms)
+                views = " ".join(f"--view {arm}_{s}={q(str(ed))}" for arm in self.arms_for(s))
                 pair.append({"sensor": s, "product": p,
                              "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {views} --layers {q(str(ld))} "
                                     f"--out {q(str(self.root / 'bundles' / f'bundle_{s}{sfx}.npz'))} "
@@ -1028,8 +1046,8 @@ class Sweep:
             if X.get("enabled", True) and len(self.sensors) > 1:
                 a_s, b_s = X.get("sensors", list(self.sensors)[:2])
                 if ep in self.sensors[a_s]["products"] and ep in self.sensors[b_s]["products"]:
-                    va = " ".join(f"--view {arm}_{a_s}={q(str(self.root / 'embeddings' / f'{a_s}{sfx}'))}" for arm in self.arms)
-                    vb = " ".join(f"--cross {arm}_{b_s}={q(str(self.root / 'embeddings' / f'{b_s}{sfx}'))}" for arm in self.arms)
+                    va = " ".join(f"--view {arm}_{a_s}={q(str(self.root / 'embeddings' / f'{a_s}{sfx}'))}" for arm in self.arms_for(a_s, b_s))
+                    vb = " ".join(f"--cross {arm}_{b_s}={q(str(self.root / 'embeddings' / f'{b_s}{sfx}'))}" for arm in self.arms_for(a_s, b_s))
                     pair.append({"sensor": "cross", "product": ep,
                                  "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {va} {vb} "
                                         f"--layers {q(str(self.layers_dir(a_s, ep)))} "
@@ -1136,6 +1154,7 @@ class Sweep:
         for b, (s, p) in keys.items():
             if s == "cross" or b not in bundles:
                 continue
+            arms = self.arms_for(s)
             for arm in arms:
                 if arm != base:
                     pv["pairs"].append([v(b, arm, s), v(b, base, s)])
@@ -1158,7 +1177,7 @@ class Sweep:
         for b, (s, p) in keys.items():
             if s != "cross" or b not in bundles:
                 continue
-            for arm in arms:
+            for arm in self.arms_for(a_s, b_s):
                 pv["pairs"].append([v(b, arm, a_s), v(b, arm, b_s)])
                 pv["label_pairs"].append([f"{b}:labels__{arm}_{a_s}", f"{b}:labels__{arm}_{b_s}"])
                 if arm != base:
@@ -1237,7 +1256,7 @@ def cmd_refresh_train(a):
     sw = Sweep(a.registry)
     win = {(s, p): sw.window_matchups(s, p) for s in [a.sensor] for p in sw.sensors[s]["products"]}
     held = sw.held_dates(a.sensor, win)
-    for arm in sw.arms:
+    for arm in sw.arms_for(a.sensor):
         if sw.kind(arm) != "retrain":
             continue
         wd = sw.weights_root / arm / a.sensor
