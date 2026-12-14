@@ -13,6 +13,14 @@ select_tile_pixels, embed_scene, embed_scene_tiled, block_groups; encoder_cost: 
             same sensor: rows = (pair_id, row, col) present in every view; targets = geophysical layers + reference
             cross sensor (TEMPO <-> GOES): each row of the first sensor paired with the nearest pixel of the other
             sensor's nearest scan (<= --max-dt-minutes, <= --max-km)
+    export-cross -y <other-sensor arm model YAML> --matchup <other-sensor arm matchup> --layers <first-sensor
+            geo_layers dir> --name <arm>_<other> --out <dir>
+                             the first sensor's export pixels (same split / max-per-scene / every / seed selection),
+                             embedded by the other sensor's arm from its nearest scan in time (<= --max-dt-minutes, any
+                             split of the other sensor) at the other-sensor pixel holding each location (<= --max-km
+                             between pixel centres); files are keyed by the first sensor's (pair_id, row, col), so a
+                             cross bundle is a plain `pair` over --view first-sensor views + --view these views.
+                             Each file also holds other_pair_id, other_split, other_dt_minutes, other_km.
     cost    -y <arm model YAML> --matchup <...> --name <arm>_<sensor> --out <dir>   -> <name>.flops.json
 """
 from __future__ import annotations
@@ -202,6 +210,219 @@ def cmd_export(a):
                          f"{len(entries)} matchup entries, {len(skipped)} unreadable, no output: {why})")
 
 
+def _embed_pixels(model, data, sf_yaml, tiled, want, seed, batch):
+    """(row, col, E, parent, maxprob) of the dataset pixels whose (row, col) are in the MultiIndex want (same pixel
+    selection as cmd_export), or None if none of them is in the scene."""
+    try:
+        from sitfuse_habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
+    except ImportError:
+        from sit_fuse.pipelines.habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
+    coord = np.asarray(data.targets_full)
+    li, si = (1, 2) if coord.shape[1] > 2 else (0, 1)
+    if tiled:
+        from sit_fuse.train.export_head_outputs import _scene_hw, _valid_tiles, tile_margin
+        thw = tuple(int(v) for v in data.data_full.shape[2:4])
+        fi, r, c = select_tile_pixels(coord, thw, 1, 0, seed, margin=tile_margin(sf_yaml, thw),
+                                      valid=_valid_tiles(data, thw), scene_hw=_scene_hw(data, thw))
+        k = pd.MultiIndex.from_arrays([r, c]).isin(want)
+        if not k.any():
+            return None
+        fi, r, c = fi[k], r[k], c[k]
+        E, lab, mp = embed_scene_tiled(model, data, fi, thw, batch)
+    else:
+        rr, cc = coord[:, li].astype(int), coord[:, si].astype(int)
+        idx = np.flatnonzero(pd.MultiIndex.from_arrays([rr, cc]).isin(want))
+        if idx.size == 0:
+            return None
+        E, lab, mp = embed_scene(model, data, idx, False, batch)
+        r, c = rr[idx], cc[idx]
+    return np.asarray(r), np.asarray(c), E, lab, mp
+
+
+def _grid(path):
+    """rasterio profile (crs, transform, height, width) of a georeferenced raster."""
+    import rasterio
+    with rasterio.open(path) as ds:
+        return {"crs": ds.crs, "transform": ds.transform, "height": ds.height, "width": ds.width}
+
+
+def _to_grid(prof, lon, lat):
+    """(row, col, km to the pixel centre, inside) of lon / lat on the raster grid prof."""
+    from pyproj import Transformer
+    from rasterio.crs import CRS
+    from rasterio.transform import rowcol, xy
+    crs = CRS.from_user_input(prof["crs"])
+    tr = None if crs.is_geographic else Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    x, y = (lon, lat) if tr is None else tr.transform(lon, lat)
+    r, c = rowcol(prof["transform"], np.asarray(x, float), np.asarray(y, float))
+    r, c = np.asarray(r, int), np.asarray(c, int)
+    ok = (r >= 0) & (c >= 0) & (r < prof["height"]) & (c < prof["width"]) & np.isfinite(lon) & np.isfinite(lat)
+    km = np.full(len(r), np.inf)
+    if ok.any():
+        px, py = xy(prof["transform"], r[ok], c[ok], offset="center")
+        px, py = np.asarray(px, float), np.asarray(py, float)
+        if tr is not None:
+            px, py = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(px, py)
+        la1, lo1, la2, lo2 = (np.deg2rad(v) for v in (np.asarray(lat)[ok], np.asarray(lon)[ok], py, px))
+        h = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+        km[ok] = 2 * R_EARTH * np.arcsin(np.sqrt(np.clip(h, 0, 1)))
+    return r, c, km, ok
+
+
+def _parse_time(s):
+    """Scene time from an ABI `_sYYYYJJJHHMMSS` or ISO `YYYYMMDDTHHMMSS` name (geo_layers.parse_time patterns,
+    without importing geo_layers' UQ stack)."""
+    import re
+    m = re.search(r"_s(\d{13})", s)
+    if m:
+        return pd.to_datetime(m.group(1), format="%Y%j%H%M%S", utc=True)
+    m = re.search(r"(\d{8}T\d{6})", s)
+    return pd.to_datetime(m.group(1), format="%Y%m%dT%H%M%S", utc=True) if m else None
+
+
+def _rec_time(rec):
+    parse_time = _parse_time
+    v = rec.get("sit_fuse_timestamp")
+    if v:
+        try:
+            t = pd.Timestamp(str(v))
+            return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+        except ValueError:
+            pass
+    for k in ("scene_id", "pair_id", "head_outputs", "sit_fuse_input", "sit_fuse_context_free"):
+        x = rec.get(k)
+        x = x[0] if isinstance(x, (list, tuple)) and x else x
+        t = parse_time(os.path.basename(str(x or "")))
+        if t is not None:
+            return t
+    return None
+
+
+def cmd_export_cross(a):
+    """Other-sensor embeddings at the first sensor's export pixels (see module doc)."""
+    from sit_fuse.datasets.dataset_utils import get_prediction_dataset
+    from sit_fuse.inference.generate_output import prep_model
+    from sit_fuse.train.classifier_utils import load_yaml
+    sf_yaml = _sf_yaml(a.yaml)
+    _use_trained_scaler(sf_yaml)
+    tiled = bool(sf_yaml["data"].get("tile", False))
+    L = pd.read_parquet(Path(a.layers) / "layers.parquet", columns=["pair_id", "row", "col", "lat", "lon", "time"])
+    if a.splits:                                  # same pixel selection as `export` of the first sensor
+        S = pd.read_parquet(Path(a.layers) / "layers.parquet", columns=["pair_id", "classifier_split"])
+        L = L[S.classifier_split.isin(a.splits).to_numpy()]
+    scenes = sorted(L.pair_id.unique())
+    if a.every > 1:
+        scenes = scenes[::a.every]
+    recs = []                                     # other-sensor scans: any split
+    for r in load_yaml(a.matchup).get("matchups", []):
+        e = r.get("sit_fuse_input") or r.get("sit_fuse_context_free")
+        t = _rec_time(r)
+        if e is None or t is None:
+            continue
+        recs.append({"pid": str(r.get("scene_id") or r.get("pair_id")), "t": t, "entry": e,
+                     "grid": r.get("head_outputs") or _input_files(e)[0],
+                     "split": str(r.get("classifier_split") or r.get("split") or "")})
+    if not recs:
+        raise SystemExit(f"{a.name}: no timed records in {a.matchup}")
+    ot = pd.Series([x["t"] for x in recs])
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    todo = {}                                     # other pid -> [(first pid, selected rows, dt)]
+    why = {"no_scan_in_time": 0, "exists": 0}
+    for pid in scenes:
+        f = out / f"{a.name}.{pid}.npz"
+        if f.exists() and not a.overwrite:
+            why["exists"] += 1
+            continue
+        g = L[L.pair_id == pid]
+        if a.max_per_scene and len(g) > a.max_per_scene:
+            g = g.sample(a.max_per_scene, random_state=a.seed)
+        t = pd.to_datetime(g.time.iloc[0], utc=True)
+        if pd.isna(t):
+            why["no_scan_in_time"] += 1
+            continue
+        dt = (ot - t).dt.total_seconds().abs() / 60
+        j = int(dt.idxmin())
+        if dt[j] > a.max_dt_minutes:
+            why["no_scan_in_time"] += 1
+            continue
+        todo.setdefault(j, []).append((pid, g, float(dt[j])))
+    LOG.info("%s: %d first-sensor scenes, %d matched to %d other-sensor scans within %.1f min (%s)", a.name,
+             len(scenes), sum(len(v) for v in todo.values()), len(todo), a.max_dt_minutes, why)
+    model, n_done, skipped = None, 0, []
+    for j, items in sorted(todo.items(), key=lambda kv: recs[kv[0]]["t"]):
+        rec = recs[j]
+        bad = _unreadable(rec["entry"])
+        if bad is not None:
+            LOG.warning("%s: scan %s skipped, input %s: %s", a.name, rec["pid"], bad[1], bad[0])
+            skipped.append({"other_pair_id": rec["pid"], "file": bad[0], "reason": bad[1]})
+            continue
+        try:
+            prof = _grid(rec["grid"])
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("%s: scan %s skipped, grid %s unreadable: %s", a.name, rec["pid"], rec["grid"], e)
+            skipped.append({"other_pair_id": rec["pid"], "file": rec["grid"], "reason": f"grid: {e}"[:300]})
+            continue
+        mapped = []
+        for pid, g, dtm in items:
+            r, c, km, ok = _to_grid(prof, g.lon.to_numpy(float), g.lat.to_numpy(float))
+            ok &= km <= a.max_km
+            if ok.any():
+                mapped.append((pid, g[ok], r[ok], c[ok], km[ok], dtm))
+        if not mapped:
+            continue
+        want = pd.MultiIndex.from_arrays([np.concatenate([m[2] for m in mapped]),
+                                          np.concatenate([m[3] for m in mapped])]).unique()
+        try:
+            data = get_prediction_dataset(sf_yaml, rec["entry"])[0]
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("%s: scan %s skipped, read failed: %s: %s", a.name, rec["pid"], type(e).__name__, e)
+            skipped.append({"other_pair_id": rec["pid"], "file": ";".join(_input_files(rec["entry"])),
+                            "reason": f"{type(e).__name__}: {e}"[:300]})
+            continue
+        if data is None or data.data_full is None:
+            continue
+        if model is None:
+            model = prep_model(sf_yaml)
+            model.eval()
+        res = _embed_pixels(model, data, sf_yaml, tiled, want, a.seed, a.batch_size)
+        if res is None:
+            continue
+        rr, cc, E, lab, mp = res
+        pos = pd.Series(np.arange(len(rr)), index=pd.MultiIndex.from_arrays([rr, cc]))
+        pos = pos[~pos.index.duplicated()]
+        for pid, g, r, c, km, dtm in mapped:
+            k = pos.reindex(pd.MultiIndex.from_arrays([r, c])).to_numpy()
+            ok = np.isfinite(k)
+            if not ok.any():
+                continue
+            k = k[ok].astype(int)
+            gg = g[ok]
+            t0 = pd.Timestamp(gg.time.iloc[0]).isoformat() if pd.notna(gg.time.iloc[0]) else ""
+            f = out / f"{a.name}.{pid}.npz"
+            tmp = f.with_suffix(".tmp.npz")
+            np.savez_compressed(tmp, pair_id=pid, time=t0, row=gg.row.to_numpy(np.int32),
+                                col=gg.col.to_numpy(np.int32), lat=gg.lat.to_numpy(np.float32),
+                                lon=gg.lon.to_numpy(np.float32), embed=E[k].astype(np.float16),
+                                parent=np.asarray(lab)[k], maxprob=np.asarray(mp)[k], other_pair_id=rec["pid"],
+                                other_split=rec["split"], other_dt_minutes=np.float32(dtm),
+                                other_km=km[ok].astype(np.float32))
+            os.replace(tmp, f)
+            n_done += 1
+    with open(out / f"{a.name}.meta.json", "w") as fh:
+        json.dump({"name": a.name, "model_yaml": a.yaml, "layers": a.layers, "matchup": a.matchup, "cross": True,
+                   "n_scenes": len(scenes), "n_matched": sum(len(v) for v in todo.values()), "n_written": n_done,
+                   "max_dt_minutes": a.max_dt_minutes, "max_km": a.max_km, "n_skipped": len(skipped), "why": why},
+                  fh, indent=1)
+    if skipped:
+        pd.DataFrame(skipped).to_csv(out / f"{a.name}.skipped.csv", index=False)
+    n_have = sum(1 for x in out.glob(f"{a.name}.*.npz") if not x.name.endswith(".tmp.npz"))
+    LOG.info("%s: %d new scenes, %d on disk, %d scans skipped", a.name, n_done, n_have, len(skipped))
+    if n_have == 0:
+        raise SystemExit(f"{a.name}: no first-sensor scene had an other-sensor scan within {a.max_dt_minutes} min "
+                         f"and {a.max_km} km ({why}; {len(skipped)} scans unreadable)")
+
+
 def _load_views(specs, kind):
     """{name: view} for 'name=dir' specs; views without exported scenes are left out with a warning."""
     out, missing = {}, []
@@ -221,10 +442,16 @@ def load_view(d, name):
             continue
         with np.load(f) as z:
             pid = str(z["pair_id"])
-            parts.append(pd.DataFrame({"key": [f"{pid}|{r}|{c}" for r, c in zip(z["row"], z["col"])],
-                                       "pair_id": pid, "time": str(z["time"]), "lat": z["lat"], "lon": z["lon"],
-                                       "parent": z["parent"], "maxprob": z["maxprob"],
-                                       "embed": list(z["embed"].astype(np.float32))}))
+            df = pd.DataFrame({"key": [f"{pid}|{r}|{c}" for r, c in zip(z["row"], z["col"])],
+                               "pair_id": pid, "time": str(z["time"]), "lat": z["lat"], "lon": z["lon"],
+                               "parent": z["parent"], "maxprob": z["maxprob"],
+                               "embed": list(z["embed"].astype(np.float32))})
+            if "other_pair_id" in z.files:            # export-cross views
+                df["other_pair_id"] = str(z["other_pair_id"])
+                df["other_split"] = str(z["other_split"])
+                df["other_dt_minutes"] = float(z["other_dt_minutes"])
+                df["other_km"] = z["other_km"]
+            parts.append(df)
     if not parts:
         raise FileNotFoundError(f"no {name}.*.npz in {d}")
     return pd.concat(parts, ignore_index=True).drop_duplicates("key").set_index("key")
@@ -313,6 +540,12 @@ def cmd_pair(a):
     meta = {"views": list(views), "missing_views": missing, "n_rows": int(len(common)), "n_groups": int(len(set(groups))),
             "n_scenes": int(first.pair_id.nunique()), "targets": sorted(targets), "cross": bool(a.cross),
             "target_coverage": cov, "dropped_targets": sorted(k for k, v in cov.items() if v < a.min_target_coverage)}
+    xv = [n for n, v in views.items() if "other_pair_id" in v.columns]
+    if xv:                                        # cross rows: which other-sensor scan / split each row came from
+        rows = views[xv[0]].loc[common, ["pair_id", "other_pair_id", "other_split", "other_dt_minutes", "other_km"]]
+        rows.reset_index().to_parquet(str(a.out) + ".rows.parquet", index=False)
+        meta["cross_views"] = xv
+        meta["other_split_rows"] = {str(k): int(v) for k, v in rows.other_split.value_counts().items()}
     with open(str(a.out) + ".json", "w") as fh:
         json.dump(meta, fh, indent=1)
     LOG.info("bundle %s: %s", a.out, meta)
@@ -408,6 +641,20 @@ def main(argv=None):
     e.add_argument("--batch-size", type=int, default=None)
     e.add_argument("--seed", type=int, default=0)
     e.add_argument("--overwrite", action="store_true")
+    x = sub.add_parser("export-cross")
+    x.add_argument("-y", "--yaml", required=True, help="other-sensor arm model YAML")
+    x.add_argument("--matchup", required=True, help="other-sensor arm matchup (any split is used)")
+    x.add_argument("--layers", required=True, help="geo_layers dir of the first sensor (pixels)")
+    x.add_argument("--name", required=True)
+    x.add_argument("--out", required=True)
+    x.add_argument("--splits", nargs="*", default=None)
+    x.add_argument("--max-per-scene", type=int, default=5000)
+    x.add_argument("--every", type=int, default=1)
+    x.add_argument("--max-dt-minutes", type=float, default=10.0)
+    x.add_argument("--max-km", type=float, default=3.0)
+    x.add_argument("--batch-size", type=int, default=None)
+    x.add_argument("--seed", type=int, default=0)
+    x.add_argument("--overwrite", action="store_true")
     q = sub.add_parser("pair")
     q.add_argument("--view", action="append", required=True)
     q.add_argument("--cross", action="append", default=None, help="other-sensor views name=dir")
@@ -429,7 +676,7 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    {"export": cmd_export, "pair": cmd_pair, "cost": cmd_cost}[a.cmd](a)
+    {"export": cmd_export, "export-cross": cmd_export_cross, "pair": cmd_pair, "cost": cmd_cost}[a.cmd](a)
 
 
 if __name__ == "__main__":

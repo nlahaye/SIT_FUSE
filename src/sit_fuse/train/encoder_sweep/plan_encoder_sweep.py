@@ -39,7 +39,10 @@ Arm kinds
 
 Per-arm sensors: arms.<arm>.skip_sensors: [goes] (or arms.<arm>.sensors: [tempo]) drops that arm x sensor from every
 stage (training, heads, UQ, physical analysis, embeddings, bench); per-sensor comparisons use the remaining arms and
-cross-sensor views use only arms present on both sensors. The baseline arm cannot skip a sensor. With no restriction
+cross-sensor views use only arms present on both sensors. Cross-sensor views (analysis.embed.cross_sensor.sensors
+[a, b]) embed sensor b at sensor a's export pixels (embed_cross: nearest b scan within max_dt_minutes, any b split,
+b pixel within max_km), so bundle_cross pairs exactly co-located rows; each row's b scan and split are kept in
+bundle_cross*.rows.parquet. The baseline arm cannot skip a sensor. With no restriction
 the plan is unchanged, so existing done-markers stay valid.
 
 Sequence arms (retrain with model_overrides.data.reader_type: temporal_stack, e.g. rtdbn): the input is the current
@@ -999,7 +1002,7 @@ class Sweep:
 
         # ---------------------------------------------------------------- representations (Rep_Taxonomy)
         EM = A.get("embed") or {}
-        emb, pair, flops, bench = [], [], [], []
+        emb, embx, pair, flops, bench = [], [], [], [], []
         eprods = self.embed_products()
         X = EM.get("cross_sensor") or {}
         for ip, ep in enumerate(eprods):
@@ -1046,14 +1049,26 @@ class Sweep:
             if X.get("enabled", True) and len(self.sensors) > 1:
                 a_s, b_s = X.get("sensors", list(self.sensors)[:2])
                 if ep in self.sensors[a_s]["products"] and ep in self.sensors[b_s]["products"]:
+                    # b_s embedded at the a_s export pixels from its nearest scan in time (any b_s split; the split is
+                    # kept per row in bundle_cross*.rows.parquet), so the cross bundle is a plain keyed pair
+                    xd = self.root / "embeddings" / f"{b_s}_at_{a_s}{sfx}"
+                    for arm in self.arms_for(a_s, b_s):
+                        embx.append({"arm": arm, "sensor": b_s, "product": ep,
+                                     "run": f"{cd}{q(self.py)} -m {MOD}.embed_views export-cross "
+                                            f"-y {q(self.model_yaml(arm, b_s))} "
+                                            f"--matchup {q(str(self.pdir(arm, b_s, ep) / 'matchups.yaml'))} "
+                                            f"--layers {q(str(self.layers_dir(a_s, ep)))} --name {arm}_{b_s} --out {q(str(xd))} "
+                                            f"--splits {' '.join(EM.get('splits', ['holdout']))} "
+                                            f"--max-per-scene {int(EM.get('max_per_scene', 3000))} --every {int(EM.get('every', 1))} "
+                                            f"--max-dt-minutes {float(X.get('max_dt_minutes', 10))} --max-km {float(X.get('max_km', 3.0))}",
+                                     "need0": self.tok("layers", a_s, ep), "need1": self.tok("check", arm, b_s, ep)})
                     va = " ".join(f"--view {arm}_{a_s}={q(str(self.root / 'embeddings' / f'{a_s}{sfx}'))}" for arm in self.arms_for(a_s, b_s))
-                    vb = " ".join(f"--cross {arm}_{b_s}={q(str(self.root / 'embeddings' / f'{b_s}{sfx}'))}" for arm in self.arms_for(a_s, b_s))
+                    vb = " ".join(f"--view {arm}_{b_s}={q(str(xd))}" for arm in self.arms_for(a_s, b_s))
                     pair.append({"sensor": "cross", "product": ep,
                                  "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {va} {vb} "
                                         f"--layers {q(str(self.layers_dir(a_s, ep)))} "
                                         f"--out {q(str(self.root / 'bundles' / f'bundle_cross{sfx}.npz'))} --rep-taxonomy {q(self.rt)} "
-                                        f"--max-rows {int(EM.get('max_rows', 60000))} --max-dt-minutes {float(X.get('max_dt_minutes', 10))} "
-                                        f"--max-km {float(X.get('max_km', 3.0))}", "prov0": self.tok("bundle", f"cross{sfx}")})
+                                        f"--max-rows {int(EM.get('max_rows', 60000))}", "prov0": self.tok("bundle", f"cross{sfx}")})
         rtc = str(self.root / "rep_taxonomy" / "paired_views_smoke_encoder_sweep.yaml")
         rt = [{"study": "paired_views", "run": f"{q(self.py)} -m {MOD}.plan_encoder_sweep rt-config {q(str(self.path))} --out {q(rtc)} && "
                       f"cd {q(self.rt)} && PYTHONPATH={q(self.rt)}:$PYTHONPATH {q(self.py)} -m "
@@ -1073,7 +1088,9 @@ class Sweep:
                                        f"--skill-filter reference=primary"})
         cpus_all = int(R.get("launcher", {}).get("cpus", 48)) if str(R.get("launcher", {}).get("cpus", 48)).isdigit() else 48
         jobs += [self.job("embed", emb, cpus=4, gpu=1, priority=1, after=[{"name": "enc_heads", "on": ["arm", "sensor"]}]),
-                 self.job("pair", pair, cpus=4, after=[dict(all_, name="embed")]),
+                 self.job("embed_cross", embx, cpus=4, gpu=1, priority=1,
+                          after=[{"name": "enc_heads", "on": ["arm", "sensor"]}]),
+                 self.job("pair", pair, cpus=4, after=[dict(all_, name="embed"), dict(all_, name="embed_cross")]),
                  self.job("rep_taxonomy", rt, cpus=int(EM.get("rt_cpus", 8)), after=[dict(all_, name="pair")]),
                  self.job("flops", flops, cpus=2, gpu=1, priority=-1, after=[dict(all_, name="embed")]),
                  self.job("bench", bench, cpus=cpus_all, gpu=1, priority=-5,
