@@ -53,6 +53,7 @@ YAML (see config/split/*.yaml):
     max_train_scenes: null
     min_units_for_test: 2      # strata with fewer units stay all-train (flagged in the summary)
     pin: {}                    # {train|val|test|excluded: [YYYY-MM-DD, ...]} fixed roles for whole days
+    pin_space: {}              # {train|val|test|excluded: [space keys]} fixed roles for whole spatial units
     seed: 0
   output:
     dir: /path/split
@@ -326,10 +327,23 @@ def split_scenes(scenes, conf):
             raise ValueError("split.pin: unknown role %s" % role)
         for d in days or []:
             pinned[_parse_date(d)] = role
+    # split.pin_space: {role: [space keys]} pins whole spatial units (e.g. held-out events) the same way
+    pinned_space = {}
+    for role, keys in (conf.get("pin_space") or {}).items():
+        if role not in ("train", "val", "test", "excluded"):
+            raise ValueError("split.pin_space: unknown role %s" % role)
+        for k in keys or []:
+            pinned_space[str(k)] = role
+    fixed = set()
     units = OrderedDict()
     for i, s in enumerate(scenes):
+        if s.get("space") is not None and str(s["space"]) in pinned_space:
+            s["split"] = pinned_space[str(s["space"])]
+            fixed.add(i)
+            continue
         if s["date"] in pinned:
             s["split"] = pinned[s["date"]]
+            fixed.add(i)
             continue
         units.setdefault(s["stratum"], OrderedDict()).setdefault(s["unit"], []).append(i)
     flags = {}
@@ -360,9 +374,9 @@ def split_scenes(scenes, conf):
                 held[s.get("space")].append(s["date"].toordinal())
         for sp in held:
             held[sp] = np.sort(np.asarray(held[sp]))
-        for s in scenes:
+        for i, s in enumerate(scenes):
             h = held.get(s.get("space"))
-            if s["split"] == "train" and s["date"] not in pinned and h is not None and len(h):
+            if s["split"] == "train" and i not in fixed and h is not None and len(h):
                 t = s["date"].toordinal()
                 j = np.searchsorted(h, t)
                 d = min(abs(t - h[min(j, len(h) - 1)]), abs(t - h[max(j - 1, 0)]))
@@ -371,7 +385,7 @@ def split_scenes(scenes, conf):
 
     by = OrderedDict()
     for i, s in enumerate(scenes):
-        if s["split"] == "train" and s["date"] not in pinned:      # pinned roles are final
+        if s["split"] == "train" and i not in fixed:      # pinned roles are final
             by.setdefault(s["stratum"], []).append(i)
     for st in by:
         by[st].sort(key=lambda i: scenes[i]["date"])

@@ -264,10 +264,16 @@ def _group_of(d: dt.date, cfg: dict[str, Any]) -> str:
     raise ValueError("classifier_split.group_by must be 'date' or 'block'.")
 
 
-def _event_of(d: dt.date, windows) -> str:
+def _event_of(d: dt.date, windows, name: str | None = None) -> str:
+    """Event of a scene: first window containing the date. A window with `pattern` (regex) also has to match
+    the scene name (needed when event windows overlap in time, e.g. per-event GeoTIFFs G15_IMG_<event>_...)."""
     for w in windows or []:
-        if dt.date.fromisoformat(str(w["start"])[:10]) <= d <= dt.date.fromisoformat(str(w["end"])[:10]):
-            return str(w["name"])
+        if not dt.date.fromisoformat(str(w["start"])[:10]) <= d <= dt.date.fromisoformat(str(w["end"])[:10]):
+            continue
+        pat = w.get("pattern")
+        if pat and not re.search(str(pat), name or ""):
+            continue
+        return str(w["name"])
     return f"{d:%Y-%m}"
 
 
@@ -494,6 +500,11 @@ def apply_splits(matchups: list[dict[str, Any]], cfg: dict[str, Any], *,
             m["head_outputs"] = str(Path(ho_cfg["directory"]) /
                                     f"{base}{ho_cfg.get('suffix', '.head_outputs.tif')}")
         m["split_group"] = _group_of(d, cs)
+        st = cs.get("stratify") or {}
+        if st.get("group_by_event"):
+            # one group per event and day: overlapping events are allocated independently and
+            # assign_groups can name a whole event ("horsefly") or one event-day ("horsefly@2019-08-06")
+            m["split_group"] = f"{_event_of(d, st.get('event_windows'), m['scene_id'])}@{m['split_group']}"
         kept.append(m)
 
     if not kept:
@@ -619,7 +630,7 @@ def apply_splits(matchups: list[dict[str, Any]], cfg: dict[str, Any], *,
             kind = "encoder_train" if roles == {ENCODER_TRAIN} else "mixed"
         else:
             kind = "unknown"
-        events = sorted({_event_of(d, windows) for d in dates})
+        events = sorted({_event_of(_as_date(m["split_date"]), windows, m.get("scene_id")) for m in ms})
         key = ["+".join(events)]
         if by_product:
             key.append("+".join(sorted({str(m.get("product")) for m in ms})))
@@ -760,7 +771,8 @@ def apply_splits(matchups: list[dict[str, Any]], cfg: dict[str, Any], *,
                                  f"(use {DEV}, {CAL} or {HOLDOUT}).")
             for v in (vals or []):
                 v = str(v)
-                hits = [g for g in ginfo if v == str(g) or v in str(g).split("+")]
+                hits = [g for g in ginfo if v == str(g) or v in str(g).split("+")
+                        or any(v in str(p).split("@") for p in str(g).split("+"))]
                 if not hits:
                     LOG.warning("assign_groups.%s: no split_group matches %r", part, v)
                     continue
