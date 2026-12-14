@@ -111,7 +111,10 @@ def _unreadable(e):
 def cmd_export(a):
     from sit_fuse.datasets.dataset_utils import get_prediction_dataset
     from sit_fuse.inference.generate_output import prep_model
-    from sit_fuse.pipelines.habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
+    try:                                          # split layout (sitfuse-habs); pre-split path via the shim
+        from sitfuse_habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
+    except ImportError:
+        from sit_fuse.pipelines.habs.followon.embed_views import embed_scene, embed_scene_tiled, select_tile_pixels
     sf_yaml = _sf_yaml(a.yaml)
     _use_trained_scaler(sf_yaml)
     tiled = bool(sf_yaml["data"].get("tile", False))
@@ -123,12 +126,16 @@ def cmd_export(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     model, n_done, skipped = None, 0, []
+    why = {"not_in_matchup": 0, "no_data": 0, "no_layer_pixels": 0}
     scenes = sorted(L.pair_id.unique())
     if a.every > 1:
         scenes = scenes[::a.every]
     for pid in scenes:
         f = out / f"{a.name}.{pid}.npz"
-        if (f.exists() and not a.overwrite) or pid not in entries:
+        if f.exists() and not a.overwrite:
+            continue
+        if pid not in entries:
+            why["not_in_matchup"] += 1
             continue
         g = L[L.pair_id == pid]
         if a.max_per_scene and len(g) > a.max_per_scene:
@@ -147,6 +154,7 @@ def cmd_export(a):
                             "reason": f"{type(e).__name__}: {e}"[:300]})
             continue
         if data is None or data.data_full is None:
+            why["no_data"] += 1
             continue
         if model is None:
             model = prep_model(sf_yaml)
@@ -160,6 +168,7 @@ def cmd_export(a):
                                           valid=_valid_tiles(data, thw), scene_hw=_scene_hw(data, thw))
             k = pd.MultiIndex.from_arrays([r, c]).isin(want)
             if not k.any():
+                why["no_layer_pixels"] += 1
                 continue
             fi, r, c = fi[k], r[k], c[k]
             E, lab, mp = embed_scene_tiled(model, data, fi, thw, a.batch_size)
@@ -167,6 +176,7 @@ def cmd_export(a):
             rr, cc = coord[:, li].astype(int), coord[:, si].astype(int)
             idx = np.flatnonzero(pd.MultiIndex.from_arrays([rr, cc]).isin(want))
             if idx.size == 0:
+                why["no_layer_pixels"] += 1
                 continue
             E, lab, mp = embed_scene(model, data, idx, False, a.batch_size)
             r, c = rr[idx], cc[idx]
@@ -181,11 +191,27 @@ def cmd_export(a):
     with open(out / f"{a.name}.meta.json", "w") as fh:
         json.dump({"name": a.name, "model_yaml": a.yaml, "model_dir": sf_yaml["output"]["out_dir"], "tiled": tiled,
                    "layers": a.layers, "n_scenes": len(scenes), "max_per_scene": a.max_per_scene,
-                   "n_skipped": len(skipped)}, fh, indent=1)
+                   "n_skipped": len(skipped), "n_empty": why}, fh, indent=1)
     if skipped:
         pd.DataFrame(skipped).to_csv(out / f"{a.name}.skipped.csv", index=False)
-    LOG.info("%s: %d new scenes, %d skipped (unreadable input%s)", a.name, n_done, len(skipped),
-             f"; see {a.name}.skipped.csv" if skipped else "")
+    LOG.info("%s: %d new scenes, %d skipped (unreadable input%s), no output: %s", a.name, n_done, len(skipped),
+             f"; see {a.name}.skipped.csv" if skipped else "", why)
+    n_have = sum(1 for x in out.glob(f"{a.name}.*.npz") if not x.name.endswith(".tmp.npz"))
+    if n_have == 0:                               # fail here, not later in pair: the view would be empty
+        raise SystemExit(f"{a.name}: no scene written to {out} ({len(scenes)} layer scenes, "
+                         f"{len(entries)} matchup entries, {len(skipped)} unreadable, no output: {why})")
+
+
+def _load_views(specs, kind):
+    """{name: view} for 'name=dir' specs; views without exported scenes are left out with a warning."""
+    out, missing = {}, []
+    for n, d in (s.split("=", 1) for s in specs):
+        try:
+            out[n] = load_view(d, n)
+        except FileNotFoundError as e:
+            LOG.warning("%s %s left out: %s", kind, n, e)
+            missing.append(n)
+    return out, missing
 
 
 def load_view(d, name):
@@ -226,8 +252,13 @@ def cmd_pair(a):
     if a.rep_taxonomy:
         sys.path.insert(0, a.rep_taxonomy)
     from reptaxonomy.intercompare.paired_views import save_bundle
-    from sit_fuse.pipelines.habs.followon.embed_views import block_groups
-    views = {n: load_view(d, n) for n, d in (s.split("=", 1) for s in a.view)}
+    try:
+        from sitfuse_habs.followon.embed_views import block_groups
+    except ImportError:
+        from sit_fuse.pipelines.habs.followon.embed_views import block_groups
+    views, missing = _load_views(a.view, "view")
+    if len(views) < (1 if a.cross else 2):
+        raise SystemExit(f"too few views with exported scenes ({list(views)}; missing {missing})")
     common = None
     for v in views.values():
         common = v.index if common is None else common.intersection(v.index, sort=False)
@@ -236,7 +267,10 @@ def cmd_pair(a):
     first = next(iter(views.values())).loc[common]
     if a.cross:
         from sklearn.neighbors import BallTree
-        other = {n: load_view(d, n) for n, d in (s.split("=", 1) for s in a.cross)}
+        other, miss_b = _load_views(a.cross, "cross")
+        missing += miss_b
+        if not other:
+            raise SystemExit(f"no cross views with exported scenes (missing {miss_b})")
         oc = None
         for v in other.values():
             oc = v.index if oc is None else oc.intersection(v.index, sort=False)
@@ -276,7 +310,7 @@ def cmd_pair(a):
     labels = {n: v.loc[common, "parent"].to_numpy().astype(np.int64) for n, v in views.items()}
     targets.update({f"maxprob_{n}": v.loc[common, "maxprob"].to_numpy(float) for n, v in views.items()})
     save_bundle(a.out, np.asarray(common), groups, arr, labels, targets, domain=None)
-    meta = {"views": list(views), "n_rows": int(len(common)), "n_groups": int(len(set(groups))),
+    meta = {"views": list(views), "missing_views": missing, "n_rows": int(len(common)), "n_groups": int(len(set(groups))),
             "n_scenes": int(first.pair_id.nunique()), "targets": sorted(targets), "cross": bool(a.cross),
             "target_coverage": cov, "dropped_targets": sorted(k for k, v in cov.items() if v < a.min_target_coverage)}
     with open(str(a.out) + ".json", "w") as fh:
@@ -289,23 +323,36 @@ def cmd_cost(a):
     import torch
     from sit_fuse.datasets.dataset_utils import get_prediction_dataset
     from sit_fuse.inference.generate_output import prep_model
-    from sit_fuse.pipelines.habs.followon.encoder_cost import _encoder_part, _flops, _params
-    from sit_fuse.pipelines.habs.hab_inference_pipeline import _device
-    from sit_fuse.pipelines.habs.uq.hab_head_export import _embed
+    try:
+        from sitfuse_habs.followon.encoder_cost import _encoder_part, _flops, _params
+        from sitfuse_habs.hab_inference_pipeline import _device
+        from sitfuse_habs.uq.hab_head_export import _embed
+    except ImportError:
+        from sit_fuse.pipelines.habs.followon.encoder_cost import _encoder_part, _flops, _params
+        from sit_fuse.pipelines.habs.hab_inference_pipeline import _device
+        from sit_fuse.pipelines.habs.uq.hab_head_export import _embed
     sf_yaml = _sf_yaml(a.yaml)
     _use_trained_scaler(sf_yaml)
     tiled = bool(sf_yaml["data"].get("tile", False))
     data = None
-    for e in _entries(a.matchup).values():
-        data = get_prediction_dataset(sf_yaml, e)[0]
+    for pid, e in _entries(a.matchup).items():
+        bad = _unreadable(e)
+        if bad is not None:
+            LOG.warning("%s: scene %s skipped, input %s: %s", a.name, pid, bad[1], bad[0])
+            continue
+        try:
+            data = get_prediction_dataset(sf_yaml, e)[0]
+        except Exception as ex:  # noqa: BLE001  (unreadable scene: try the next one)
+            LOG.warning("%s: scene %s skipped, read failed: %s: %s", a.name, pid, type(ex).__name__, ex)
+            data = None
+            continue
         if data is not None and data.data_full is not None:
             break
     if data is None or data.data_full is None:
         raise SystemExit("no readable scene")
     model = prep_model(sf_yaml)
     model.eval()
-    x = torch.as_tensor(np.asarray(data.data_full[:a.batch]), dtype=torch.float32, device=_device(model))
-    pix = int(x.shape[0]) * (int(x.shape[2]) * int(x.shape[3]) if tiled and x.ndim == 4 else 1)
+    dev = _device(model)
 
     class _Enc(torch.nn.Module):
         def __init__(self, m):
@@ -315,13 +362,26 @@ def cmd_cost(a):
         def forward(self, xx):
             return _embed(self.m, xx)
 
-    with torch.no_grad():
-        f_enc, m_enc = _flops(_Enc(model), x)
-        f_all, m_all = _flops(model, x)
-        e = _embed(model, x)
+    nb = max(1, int(a.batch))
+    while True:                                   # CUDA OOM (e.g. a shared GPU): halve the batch; per-pixel cost is unchanged
+        try:
+            x = torch.as_tensor(np.asarray(data.data_full[:nb]), dtype=torch.float32, device=dev)
+            with torch.no_grad():
+                f_enc, m_enc = _flops(_Enc(model), x)
+                f_all, m_all = _flops(model, x)
+                e = _embed(model, x)
+            break
+        except torch.OutOfMemoryError:
+            x = None
+            torch.cuda.empty_cache()
+            if nb == 1:
+                raise
+            LOG.warning("%s: CUDA out of memory at batch %d, retrying with %d", a.name, nb, nb // 2)
+            nb //= 2
+    pix = int(x.shape[0]) * (int(x.shape[2]) * int(x.shape[3]) if tiled and x.ndim == 4 else 1)
     enc = _encoder_part(model)
     rec = {"arm": a.name, "model_yaml": a.yaml, "model_dir": sf_yaml["output"]["out_dir"], "tiled": tiled,
-           "input_shape": list(x.shape), "pixels_in_batch": pix, "embed_dim": int(e.reshape(e.shape[0], -1).shape[1]),
+           "input_shape": list(x.shape), "batch": nb, "pixels_in_batch": pix, "embed_dim": int(e.reshape(e.shape[0], -1).shape[1]),
            "params_total": _params(model), "params_encoder": _params(enc) if enc is not None else None,
            "flops_encoder_batch": f_enc, "flops_total_batch": f_all,
            "flops_per_pixel": (f_enc / pix) if f_enc else None, "macs_per_pixel": (m_enc / pix) if m_enc else None,
