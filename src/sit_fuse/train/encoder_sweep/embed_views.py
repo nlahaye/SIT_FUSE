@@ -320,7 +320,7 @@ def cmd_export_cross(a):
         if e is None or t is None:
             continue
         recs.append({"pid": str(r.get("scene_id") or r.get("pair_id")), "t": t, "entry": e,
-                     "grid": r.get("head_outputs") or _input_files(e)[0],
+                     "grid": [g for g in [r.get("head_outputs")] + list(_input_files(e)) if g],
                      "split": str(r.get("classifier_split") or r.get("split") or "")})
     if not recs:
         raise SystemExit(f"{a.name}: no timed records in {a.matchup}")
@@ -357,11 +357,20 @@ def cmd_export_cross(a):
             LOG.warning("%s: scan %s skipped, input %s: %s", a.name, rec["pid"], bad[1], bad[0])
             skipped.append({"other_pair_id": rec["pid"], "file": bad[0], "reason": bad[1]})
             continue
-        try:
-            prof = _grid(rec["grid"])
-        except Exception as e:  # noqa: BLE001
-            LOG.warning("%s: scan %s skipped, grid %s unreadable: %s", a.name, rec["pid"], rec["grid"], e)
-            skipped.append({"other_pair_id": rec["pid"], "file": rec["grid"], "reason": f"grid: {e}"[:300]})
+        prof, err = None, None                    # pixel grid: head outputs if exported, else the input raster
+        for gp in rec["grid"]:                    # (head outputs are written on the input grid)
+            if not os.path.exists(gp):
+                continue
+            try:
+                prof = _grid(gp)
+                break
+            except Exception as e:  # noqa: BLE001
+                err = f"{gp}: {e}"
+        if prof is None:
+            LOG.warning("%s: scan %s skipped, no readable georeferenced grid (%s)", a.name, rec["pid"],
+                        err or "files missing: " + ", ".join(rec["grid"]))
+            skipped.append({"other_pair_id": rec["pid"], "file": ";".join(rec["grid"]),
+                            "reason": f"grid: {err or 'missing'}"[:300]})
             continue
         mapped = []
         for pid, g, dtm in items:
