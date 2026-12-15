@@ -354,9 +354,9 @@ def main():
         t = t.replace(microsecond=0)
         if os.path.exists(path := cfg["outdir"] / "rasters" /
                           f"{cfg['prefix']}_{t:%Y%m%dT%H%M%SZ}_{ov[0]['platform']}.tif") and not cfg["overwrite"]:
-            print(f"[skip] {path.name} exists")
-            continue
-        path = write_overpass(ras, t, ov[0]["platform"], cfg)
+            print(f"[skip] {path.name} exists")       # still recorded: a rerun repairs a lost manifest
+        else:
+            path = write_overpass(ras, t, ov[0]["platform"], cfg)
         rec = {"raster": str(path), "platform": ov[0]["platform"], "time_utc": f"{t:%Y-%m-%dT%H:%M:%SZ}",
                "granules": [g["name"] for g in ov], "versions": sorted({str(g["version"]) for g in ov}),
                "smoke_cells": int((ras == 1).sum()), "not_smoke_cells": int((ras == 0).sum()),
@@ -366,11 +366,48 @@ def main():
               f"unobserved={rec['unobserved_cells']}")
     cfg["outdir"].mkdir(parents=True, exist_ok=True)
     mpath = cfg["outdir"] / f"{cfg['prefix']}_manifest.json"
-    old = json.loads(mpath.read_text()) if mpath.exists() else []
-    keep = {r["raster"]: r for r in old}
-    keep.update({r["raster"]: r for r in manifest})
-    mpath.write_text(json.dumps(sorted(keep.values(), key=lambda r: r["time_utc"]), indent=2))
+    update_manifest(mpath, manifest)
     print(f"\n{len(manifest)} overpass rasters written; manifest {mpath}")
+
+
+def _read_manifest(mpath):
+    """Manifest records; a truncated / corrupt file is moved aside and its complete records are recovered."""
+    if not mpath.exists():
+        return []
+    text = mpath.read_text()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        bad = mpath.with_name(f"{mpath.name}.corrupt.{dt.datetime.now():%Y%m%dT%H%M%S}")
+        os.replace(mpath, bad)
+        dec, recs, i = json.JSONDecoder(), [], text.find("{")
+        while i >= 0:
+            try:
+                r, j = dec.raw_decode(text, i)
+            except json.JSONDecodeError:
+                break                                     # first incomplete record: stop
+            if isinstance(r, dict) and "raster" in r and "time_utc" in r:
+                recs.append(r)
+            i = text.find("{", j)
+        print(f"[warn] manifest {mpath} unreadable ({exc}); moved to {bad.name}, "
+              f"{len(recs)} complete record(s) recovered")
+        return recs
+
+
+def update_manifest(mpath, manifest):
+    """Merge records into the shared manifest under a file lock (parallel pulls write the same outdir);
+    written to a temporary file and renamed, so an interrupted run cannot leave a partial manifest."""
+    import fcntl
+    with open(mpath.with_name(mpath.name + ".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            keep = {r["raster"]: r for r in _read_manifest(mpath)}
+            keep.update({r["raster"]: r for r in manifest})
+            tmp = mpath.with_name(f"{mpath.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(sorted(keep.values(), key=lambda r: r["time_utc"]), indent=2))
+            os.replace(tmp, mpath)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
 
 
 if __name__ == "__main__":
