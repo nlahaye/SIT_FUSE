@@ -293,6 +293,7 @@ class Sweep:
         r = self.reg
         self.root = Path(r["sweep_root"])
         self.train_dir = Path(r.get("train_dir") or TRAIN)
+        self.search_dirs = [Path(x) for x in (r.get("search_dirs") or [])]   # extra roots for relative names
         self.py = r.get("python", "python")
         self.rt = r.get("rep_taxonomy")
         self.weights_root = Path(r.get("weights_root") or self.root / "weights")
@@ -320,8 +321,36 @@ class Sweep:
         self.report = []
         self._bad = []                                    # unreadable inputs dropped for the current arm/sensor
 
+    def roots(self):
+        """Roots for relative config / script names: train_dir, search_dirs, the registry's train folder and the
+        installed sitfuse_firesmoke train folder (split-repo layout: domain configs moved out of SIT_FUSE/train)."""
+        out = [self.train_dir, *self.search_dirs]
+        for q_ in self.path.parents:
+            if q_.name == "train":
+                out.append(q_)
+                break
+        try:
+            import importlib.util
+            sp = importlib.util.find_spec("sitfuse_firesmoke")
+            if sp and sp.origin:
+                out.append(Path(sp.origin).parent / "train")
+        except (ImportError, ValueError):
+            pass
+        seen, res = set(), []
+        for x in out:
+            if str(x) not in seen:
+                seen.add(str(x))
+                res.append(x)
+        return res
+
     def ab(self, p):
-        return str(p if os.path.isabs(str(p)) else (self.train_dir / p).resolve())
+        """Absolute path of p: the first root holding it, else train_dir / p (callers report the missing file)."""
+        if os.path.isabs(str(p)):
+            return str(p)
+        for r in self.roots():
+            if (r / p).exists():
+                return str((r / p).resolve())
+        return str((self.train_dir / p).resolve())
 
     def product_dates(self, p):
         return set().union(*(d for d, ps in self.events.values() if ps is None or p in ps))

@@ -68,6 +68,9 @@ class Spec:
         self.d = read(self.path)
         d = self.d
         self.sw = Sweep(self._ab(d["registry"]))
+        if d.get("train_dir"):                            # spec override: where relative names resolve and jobs run
+            self.sw.train_dir = Path(d["train_dir"])
+        self.sw.search_dirs += [Path(x) for x in (d.get("search_dirs") or [])]
         self.out = Path(d["out_dir"])
         self.py = d.get("python") or self.sw.py
         self.events = {}
@@ -445,8 +448,18 @@ def production_file(spec, s, p):
     if M.get("production"):
         return spec.ab(M["production"])
     sp = spec.sw.sensors[s]["products"][p]
-    uq = read(spec.ab(sp["uq_config"]))
-    return spec.ab(uq["data"]["matchup_file"])
+    f = spec.ab(sp["uq_config"])
+    if not os.path.exists(f):
+        raise SystemExit(f"{s}/{p}: UQ config {sp['uq_config']} not found under {[str(r) for r in spec.sw.roots()]}; "
+                         f"set train_dir / search_dirs in the spec, or matchups.{s}.{p}.production")
+    m = read(f)["data"]["matchup_file"]
+    g = spec.ab(m)
+    if not os.path.exists(g) and not os.path.isabs(m) and (Path(f).parent / m).exists():
+        g = str((Path(f).parent / m).resolve())          # relative to the UQ config's folder
+    if not os.path.exists(g):
+        raise SystemExit(f"{s}/{p}: production matchup file {m} (from {f}) not found under "
+                         f"{[str(r) for r in spec.sw.roots()]}; set train_dir / search_dirs in the spec")
+    return g
 
 
 def merged_file(spec, s, p, pre=False):
