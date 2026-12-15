@@ -103,6 +103,36 @@ def read(p):
         return yaml.safe_load(f) or {}
 
 
+def find_registry(p):
+    """Registry path as given, else relative to this package, the train directory or the installed
+    sitfuse_firesmoke package (split-repo layout; the old train/encoder_sweep paths are symlinks)."""
+    p = Path(p)
+    if p.exists():
+        return p.resolve()
+    tried = [p.resolve()]
+    roots = [HERE, TRAIN]
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("sitfuse_firesmoke")
+        if spec and spec.origin:
+            roots += [Path(spec.origin).parent / "train" / "encoder_sweep", Path(spec.origin).parent / "train"]
+    except (ImportError, ValueError):
+        pass
+    parts = p.parts
+    if "sitfuse_firesmoke" in parts:                       # .../sitfuse_firesmoke/train/encoder_sweep/x.yaml
+        tail = Path(*parts[parts.index("sitfuse_firesmoke") + 1:])
+        cands = [r.parent.parent / tail for r in roots[2:3]] if len(roots) > 2 else []
+    else:
+        cands = []
+    cands += [r / p for r in roots] + [r / p.name for r in roots]
+    for c in cands:
+        tried.append(c)
+        if c.exists():
+            print(f"registry {p} not found; using {c.resolve()}")
+            return c.resolve()
+    raise FileNotFoundError("registry not found; tried:\n  " + "\n  ".join(map(str, tried)))
+
+
 def write(p, obj):
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -258,7 +288,7 @@ def head_name(rec):
 # ----------------------------------------------------------------------------- sweep
 class Sweep:
     def __init__(self, reg_path):
-        self.path = Path(reg_path).resolve()
+        self.path = find_registry(reg_path)
         self.reg = read(self.path)
         r = self.reg
         self.root = Path(r["sweep_root"])

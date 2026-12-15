@@ -202,6 +202,11 @@ def build_plan(spec):
     for name, R in (spec.d.get("references") or {}).items():
         if R.get("enabled", True) is False:
             continue
+        if R.get("template") and not Path(spec.ab(R["template"])).exists():
+            LOG.warning("reference %s: template %s not found; its pulls are left out", name, spec.ab(R["template"]))
+            report.append(f"  references.{name}: template {spec.ab(R['template'])} not found; pulls left out "
+                          f"(matchups use rasters already on disk)")
+            continue
         for rname, rng in spec.ranges(R.get("ranges")).items():
             cfg = ref_pull_cfg(spec, name, R, rname, rng)
             steps = [f"{py} -m {R['module']} {q(cfg)} " + " ".join(R.get("args") or [])]
