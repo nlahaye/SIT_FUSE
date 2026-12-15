@@ -51,6 +51,17 @@ wraps the base reader, moves delete_chans into the reader and sets number_channe
 rtdbn.n_visible / seq_len from the stacked input (see Sweep.set_temporal). Scans of held-out days are never history.
 
 window.events.<e>.products (optional) limits an event to some products (e.g. a fire-only event).
+window.events.<e>.eval_only: true marks an evaluation-only event (encoder_sweep.eval_events builds its matchups with
+the production encoder): its days are pulled and evaluated, but never enter encoder configs (files_test, held days /
+temporal exclude_dates), so model.yaml and training jobs stay unchanged. Their head-export entries go to their own
+shards (export_eval_###.yaml) after the existing ones, so finished shards keep their file lists.
+sensors.<s>.products.<p>.matchup_file (optional) replaces the UQ config's data.matchup_file (e.g. the merged
+production + evaluation-event matchups of eval_events); sensors.<s>.products.<p>.uq_overrides are dotted keys
+applied after uq.overrides (e.g. evaluation.references.<name>: {...} for the attached references).
+evaluation_tag: <tag> (optional) writes every evaluation output (arm UQ dirs / matchups, analysis, embeddings,
+bundles, rep_taxonomy, check / layers / bundle tokens) under <sweep_root>/eval_<tag>/, so a changed window or
+reference set reruns the evaluation without touching training, weights or head outputs, and the untagged results
+stay as they were for comparison.
 analysis.embed.products lists the products with Rep_Taxonomy views (smoke keeps the old file names; other products
 get a _<product> suffix on embeddings/, bundles/ and the paired-view keys).
 
@@ -215,6 +226,12 @@ def _events(spec):
     return out
 
 
+def _eval_only(spec):
+    """Names of the enabled window events marked eval_only: true."""
+    return {n for n, ev in ((spec or {}).get("events") or {}).items()
+            if ev.get("enabled", True) and ev.get("eval_only", False)}
+
+
 def thin(recs, every):
     """First record per (product, event, every-minute bin), as load_matchups(every_minutes=...)."""
     if not every:
@@ -253,6 +270,12 @@ class Sweep:
         if not self.events:
             raise ValueError("window.events selects no dates")
         self.dates = set().union(*(d for d, _ in self.events.values()))
+        ev_only = _eval_only(r.get("window"))
+        # model dates: days of the non-evaluation-only events (encoder configs see only these)
+        self.model_dates = set().union(set(), *(d for k, (d, _) in self.events.items() if k not in ev_only))
+        self.eval_dates = set().union(set(), *(d for k, (d, _) in self.events.items() if k in ev_only)) - self.model_dates
+        self.tag = str(r.get("evaluation_tag") or "").strip()
+        self.eroot = self.root / f"eval_{self.tag}" if self.tag else self.root
         tw = r.get("train_window") or r.get("window")
         self.train_events = _events(tw)
         self.train_dates = set().union(*(d for d, _ in self.train_events.values())) if self.train_events else set()
@@ -281,16 +304,21 @@ class Sweep:
         return self.root / "arms" / arm / s
 
     def pdir(self, arm, s, p):
-        return self.adir(arm, s) / p
+        """Evaluation directory of arm x sensor x product (under eval_<tag>/ when evaluation_tag is set)."""
+        return self.eroot / "arms" / arm / s / p
 
     def heads(self, arm, s):
         return self.adir(arm, s) / "heads"
 
+    EVAL_TOKENS = ("check", "layers", "bundle")
+
     def tok(self, kind, *k):
+        if self.tag and kind in self.EVAL_TOKENS:
+            kind = f"{kind}.{self.tag}"
         return str(self.state / "tokens" / f"{kind}_{'_'.join(k)}")
 
     def layers_dir(self, s, p):
-        return self.root / "analysis" / f"{s}_{p}" / "layers"
+        return self.eroot / "analysis" / f"{s}_{p}" / "layers"
 
     def skips(self, arm, s):
         """True if arm is restricted away from sensor s (arms.<arm>.skip_sensors: [s], or arms.<arm>.sensors without s)."""
@@ -336,7 +364,7 @@ class Sweep:
     def window_matchups(self, s, p):
         sp = self.sensors[s]["products"][p]
         uq = read(self.ab(sp["uq_config"]))
-        src = self.ab(uq["data"]["matchup_file"])
+        src = self.ab(sp.get("matchup_file") or uq["data"]["matchup_file"])
         doc = read(src)
         recs = doc.get("matchups", [])
         pd_ = self.product_dates(p)
@@ -359,7 +387,8 @@ class Sweep:
         days = set()
         for (s2, _), (_, doc, _, _) in win.items():
             if s2 == s:
-                days |= {rec_date(r) for r in doc.get("matchups", []) if r.get("classifier_split") in ex and rec_date(r)}
+                days |= {rec_date(r) for r in doc.get("matchups", []) if r.get("classifier_split") in ex and rec_date(r)
+                         and rec_date(r) not in self.eval_dates}     # evaluation-only days never meet training
         out = set()
         for d in days:
             out |= {x.strftime("%Y-%m-%d") for x in pd.date_range(pd.Timestamp(d) - pd.Timedelta(days=bd),
@@ -554,7 +583,7 @@ class Sweep:
         rows = self.train_files(s, base, win or {}, held_dates)
         y["data"]["files_train"] = [r["file"] for r in rows]
         y["data"]["files_test"] = self.readable("files_test", [f for f in (base["data"].get("files_test") or [])
-                                                               if file_date(f, fd) in self.dates])
+                                                               if file_date(f, fd) in self.model_dates])
         if "files_holdout" in base["data"]:
             y["data"]["files_holdout"] = list(y["data"]["files_test"])
         if "files_val_scenes" in base["data"]:
@@ -756,6 +785,8 @@ class Sweep:
             c["invalid_clusters"] = {k: ([] if isinstance(v, list) else v) for k, v in c["invalid_clusters"].items()}
         for k, v in (U.get("overrides") or {}).items():
             set_dotted(c, k, v)
+        for k, v in ((self.sensors[s]["products"][p] or {}).get("uq_overrides") or {}).items():
+            set_dotted(c, k, v)
         return c
 
     def drop_shift_tests(self, c, recs):
@@ -829,7 +860,7 @@ class Sweep:
             for arm in self.arms_for(s):
                 kind = self.kind(arm)
                 hd = self.heads(arm, s)
-                entries, seen = [], set()
+                entries, entries_ev, seen = [], [], set()
                 for (s2, p), (uq, doc, recs, need) in win.items():
                     if s2 != s:
                         continue
@@ -843,6 +874,8 @@ class Sweep:
                                 seen.add(head_name(r))
                                 if unreadable(e) and rec_date(r) not in pend:   # no head output -> `check` drops it
                                     n_bad[(arm, s)] = n_bad.get((arm, s), 0) + 1
+                                elif rec_date(r) in self.eval_dates:
+                                    entries_ev.append(e)                   # own shards: old shard lists unchanged
                                 else:
                                     entries.append(e)
                         out.append(r)
@@ -904,8 +937,17 @@ class Sweep:
                                       "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep export-shard "
                                              f"--cfg {q(cfgp)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
                                       "need0": self.tok("smoke", arm, s), "prov0": self.tok("heads", arm, s)})
-                self.report.append(f"  {arm}/{s}: {len(entries)} head-output scenes in "
-                                   f"{-(-len(entries) // n)} export shards -> {hd}")
+                n0 = -(-len(entries) // n)
+                for k in range(0, len(entries_ev), n):          # evaluation-only days: export_eval_###.yaml
+                    cfgp = self.export_cfg(arm, s, entries_ev[k:k + n], hd,
+                                           self.adir(arm, s) / f"export_eval_{k // n:03d}.yaml")
+                    enc_heads.append({"arm": arm, "sensor": s, "shard": n0 + k // n,
+                                      "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep export-shard "
+                                             f"--cfg {q(cfgp)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
+                                      "need0": self.tok("smoke", arm, s), "prov0": self.tok("heads", arm, s)})
+                self.report.append(f"  {arm}/{s}: {len(entries)} head-output scenes in {n0} export shards"
+                                   + (f" + {len(entries_ev)} evaluation-only scenes in {-(-len(entries_ev) // n)} "
+                                      f"export_eval shards" if entries_ev else "") + f" -> {hd}")
 
         res = R.get("resources") or {}
         jobs += [self.job("data_pull", pulls, cpus=pcpus, gpu=0, priority=5),
@@ -944,7 +986,7 @@ class Sweep:
         bopt = (f"--bootstrap {int(B.get('n', 200))} --block-hours {int(B.get('block_hours', 3))} "
                 f"--tile-deg {float(B.get('tile_deg', 1.0))} --baseline {self.baseline} "
                 f"--reference {A.get('reference', 'primary')}")
-        strata_yaml = write(self.root / "analysis" / "strata.yaml", {"strata": A.get("strata") or {}})
+        strata_yaml = write(self.eroot / "analysis" / "strata.yaml", {"strata": A.get("strata") or {}})
         for s, S in self.sensors.items():
             for p in S["products"]:
                 ld = self.layers_dir(s, p)
@@ -962,7 +1004,7 @@ class Sweep:
                 lay_m.append({"sensor": s, "product": p,
                               "run": f"{cd}{q(self.py)} -m {MOD}.geo_layers merge --out {q(str(ld))}",
                               "prov0": self.tok("layers", s, p)})
-                adir = self.root / "analysis" / f"{s}_{p}"
+                adir = self.eroot / "analysis" / f"{s}_{p}"
                 specs = []
                 for arm in self.arms_for(s):
                     sf = str(adir / "samples" / f"{arm}.{model}.parquet")
@@ -1012,7 +1054,7 @@ class Sweep:
                     continue
                 p = ep
                 ld = self.layers_dir(s, p)
-                ed = self.root / "embeddings" / f"{s}{sfx}"
+                ed = self.eroot / "embeddings" / f"{s}{sfx}"
                 for arm in self.arms_for(s):
                     fin = str(self.pdir(arm, s, p) / "matchups.yaml")
                     emb.append({"arm": arm, "sensor": s, "product": p,
@@ -1043,7 +1085,7 @@ class Sweep:
                 views = " ".join(f"--view {arm}_{s}={q(str(ed))}" for arm in self.arms_for(s))
                 pair.append({"sensor": s, "product": p,
                              "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {views} --layers {q(str(ld))} "
-                                    f"--out {q(str(self.root / 'bundles' / f'bundle_{s}{sfx}.npz'))} "
+                                    f"--out {q(str(self.eroot / 'bundles' / f'bundle_{s}{sfx}.npz'))} "
                                     f"--rep-taxonomy {q(self.rt)} --max-rows {int(EM.get('max_rows', 60000))}",
                              "prov0": self.tok("bundle", f"{s}{sfx}")})
             if X.get("enabled", True) and len(self.sensors) > 1:
@@ -1051,7 +1093,7 @@ class Sweep:
                 if ep in self.sensors[a_s]["products"] and ep in self.sensors[b_s]["products"]:
                     # b_s embedded at the a_s export pixels from its nearest scan in time (any b_s split; the split is
                     # kept per row in bundle_cross*.rows.parquet), so the cross bundle is a plain keyed pair
-                    xd = self.root / "embeddings" / f"{b_s}_at_{a_s}{sfx}"
+                    xd = self.eroot / "embeddings" / f"{b_s}_at_{a_s}{sfx}"
                     for arm in self.arms_for(a_s, b_s):
                         embx.append({"arm": arm, "sensor": b_s, "product": ep,
                                      "run": f"{cd}{q(self.py)} -m {MOD}.embed_views export-cross "
@@ -1062,14 +1104,14 @@ class Sweep:
                                             f"--max-per-scene {int(EM.get('max_per_scene', 3000))} --every {int(EM.get('every', 1))} "
                                             f"--max-dt-minutes {float(X.get('max_dt_minutes', 10))} --max-km {float(X.get('max_km', 3.0))}",
                                      "need0": self.tok("layers", a_s, ep), "need1": self.tok("check", arm, b_s, ep)})
-                    va = " ".join(f"--view {arm}_{a_s}={q(str(self.root / 'embeddings' / f'{a_s}{sfx}'))}" for arm in self.arms_for(a_s, b_s))
+                    va = " ".join(f"--view {arm}_{a_s}={q(str(self.eroot / 'embeddings' / f'{a_s}{sfx}'))}" for arm in self.arms_for(a_s, b_s))
                     vb = " ".join(f"--view {arm}_{b_s}={q(str(xd))}" for arm in self.arms_for(a_s, b_s))
                     pair.append({"sensor": "cross", "product": ep,
                                  "run": f"{cd}{q(self.py)} -m {MOD}.embed_views pair {va} {vb} "
                                         f"--layers {q(str(self.layers_dir(a_s, ep)))} "
-                                        f"--out {q(str(self.root / 'bundles' / f'bundle_cross{sfx}.npz'))} --rep-taxonomy {q(self.rt)} "
+                                        f"--out {q(str(self.eroot / 'bundles' / f'bundle_cross{sfx}.npz'))} --rep-taxonomy {q(self.rt)} "
                                         f"--max-rows {int(EM.get('max_rows', 60000))}", "prov0": self.tok("bundle", f"cross{sfx}")})
-        rtc = str(self.root / "rep_taxonomy" / "paired_views_smoke_encoder_sweep.yaml")
+        rtc = str(self.eroot / "rep_taxonomy" / "paired_views_smoke_encoder_sweep.yaml")
         rt = [{"study": "paired_views", "run": f"{q(self.py)} -m {MOD}.plan_encoder_sweep rt-config {q(str(self.path))} --out {q(rtc)} && "
                       f"cd {q(self.rt)} && PYTHONPATH={q(self.rt)}:$PYTHONPATH {q(self.py)} -m "
                       f"reptaxonomy.intercompare.paired_views -y {q(rtc)}"}]
@@ -1080,9 +1122,9 @@ class Sweep:
                 summary.append({"sensor": s, "product": p,
                                 "run": f"PYTHONPATH={q(self.rt)}:$PYTHONPATH {q(self.py)} -m reptaxonomy.resources.run_ledger "
                                        f"summary --ledger {q(str(self.root / 'resources' / 'ledger'))} "
-                                       f"--out {q(str(self.root / 'resources' / f'summary_{s}_{p}.csv'))} "
+                                       f"--out {q(str(self.eroot / 'resources' / f'summary_{s}_{p}.csv'))} "
                                        f"--flops-dir {q(str(self.root / 'resources' / 'flops'))} --skill-csv "
-                                       f"{q(str(self.root / 'analysis' / f'{s}_{p}' / 'stratify' / 'skill.csv'))} "
+                                       f"{q(str(self.eroot / 'analysis' / f'{s}_{p}' / 'stratify' / 'skill.csv'))} "
                                        f"--skill-arm-col arm_sensor --skill-col value --skill-filter metric=roc_auc "
                                        f"--skill-filter sensor={s} --skill-filter layer=all --skill-filter bin=all "
                                        f"--skill-filter reference=primary"})
@@ -1105,7 +1147,7 @@ class Sweep:
                 j["after"] = [a for a in j["after"] if (a if isinstance(a, str) else a["name"]) in names]
                 if not j["after"]:
                     del j["after"]
-        self.sample_rt_config(write_to=self.root / "rep_taxonomy" / "paired_views.expected.yaml")
+        self.sample_rt_config(write_to=self.eroot / "rep_taxonomy" / "paired_views.expected.yaml")
         return {"launcher": launcher, "jobs": jobs}
 
     @staticmethod
@@ -1156,8 +1198,8 @@ class Sweep:
         floor = (self.reg.get("analysis") or {}).get("embed", {}).get("seed_floor", ["dbn_seed1", "dbn_win"])
         sens = list(self.sensors)
         keys = self.bundle_keys()
-        bundles = bundles or {k: {"path": str(self.root / "bundles" / f"bundle_{k}.npz"), "targets": None} for k in keys}
-        pv = {"out_dir": str(self.root / "rep_taxonomy"), "inputs": {k: v["path"] for k, v in bundles.items()},
+        bundles = bundles or {k: {"path": str(self.eroot / "bundles" / f"bundle_{k}.npz"), "targets": None} for k in keys}
+        pv = {"out_dir": str(self.eroot / "rep_taxonomy"), "inputs": {k: v["path"] for k, v in bundles.items()},
               "max_rows": 20000, "debiased_max_rows": 3000,
               "metrics": ["linear_cka", "linear_cka_debiased", "knn_jaccard", "procrustes", "ridge_r2"],
               "knn": {"k": 10, "metric": "euclidean", "standardize": True},
@@ -1287,13 +1329,13 @@ def cmd_refresh_train(a):
 def cmd_rt_config(a):
     sw = Sweep(a.registry)
     bundles = {}
-    for f in sorted((sw.root / "bundles").glob("bundle_*.npz")):
+    for f in sorted((sw.eroot / "bundles").glob("bundle_*.npz")):
         k = f.stem.replace("bundle_", "")
         meta = Path(str(f) + ".json")
         m = json.loads(meta.read_text()) if meta.exists() else {}
         bundles[k] = {"path": str(f), "targets": m.get("targets"), "views": m.get("views")}
     if not bundles:
-        raise SystemExit(f"no bundles in {sw.root / 'bundles'}")
+        raise SystemExit(f"no bundles in {sw.eroot / 'bundles'}")
     write(a.out, sw.sample_rt_config(bundles))
     print(f"wrote {a.out}")
 

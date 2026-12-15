@@ -14,6 +14,11 @@ Default sources:
   GOES-18: noaa-goes18
   GOES-19: noaa-goes19
 
+Existing outputs are reused: a scan whose GeoTIFF already exists (non-empty) is skipped before any download, and
+NetCDFs already on disk are read from output.directory/raw/<bucket>/YYYY/DDD/ or from any input.local_raw_dirs entry
+(same layout, e.g. an earlier binary-mask pull) before S3 is used. input.local_only: true lists scans from the local
+NetCDFs only (no S3). output.delete_netcdf: true removes NetCDFs this run downloaded once their GeoTIFF is written.
+
 Usage:
   python pull_goes_abi_fdcc_fire_mask.py config.yaml
 
@@ -537,18 +542,54 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "output_nodata": output_nodata,
         "output_dir": output_dir,
         "overwrite": bool(cfg.get("overwrite", False)),
+        "local_raw_dirs": [Path(d) for d in (cfg.get("input") or {}).get("local_raw_dirs") or []],
+        "local_only": bool((cfg.get("input") or {}).get("local_only", False)),
+        "delete_netcdf": bool(output_cfg.get("delete_netcdf", False)),
     }
+
+
+def raster_path(config: dict[str, Any], start_time: dt.datetime) -> Path:
+    return (config["output_dir"] / "rasters" / config["satellite"] / f"{start_time:%Y}" / f"{start_time:%m}"
+            / f"fdcc_fire_mask_{start_time:%Y%m%dT%H%M%SZ}.tif")
+
+
+def local_netcdf(config: dict[str, Any], source: GoesFile) -> Path | None:
+    """An existing NetCDF of this scan under output.directory or input.local_raw_dirs (layout raw/<bucket>/YYYY/DDD)."""
+    for root in [config["output_dir"], *config["local_raw_dirs"]]:
+        for base in (root / "raw", root):
+            f = base / source.bucket / f"{source.start_time:%Y}" / f"{source.start_time:%j}" / source.filename
+            if f.exists() and f.stat().st_size > 0:
+                return f
+    return None
+
+
+def list_local_files(config: dict[str, Any]) -> list[GoesFile]:
+    """Scans in the time range from the local NetCDFs only (input.local_only)."""
+    out, seen = [], set()
+    day = config["start"].replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= config["end"]:
+        for root in [config["output_dir"], *config["local_raw_dirs"]]:
+            for base in (root / "raw", root):
+                d = base / config["bucket"] / f"{day:%Y}" / f"{day:%j}"
+                for f in sorted(d.glob("*.nc")) if d.is_dir() else []:
+                    t = parse_goes_start_time(f.name)
+                    if t and config["start"] <= t <= config["end"] and f.name not in seen:
+                        seen.add(f.name)
+                        out.append(GoesFile(bucket=config["bucket"], key=f"{PRODUCT}/{t:%Y/%j/%H}/{f.name}",
+                                            start_time=t))
+        day += dt.timedelta(days=1)
+    return sorted(out, key=lambda g: g.start_time)
 
 
 def main(config_path: Path) -> None:
     """Download FDCC files and rasterize their Mask variable."""
     config = validate_config(load_yaml(config_path))
-    s3_client = get_unsigned_s3_client()
+    s3_client = None if config["local_only"] else get_unsigned_s3_client()
 
     output_dir: Path = config["output_dir"]
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    files = list(
+    files = list_local_files(config) if config["local_only"] else list(
         list_fdcc_files(
             s3_client=s3_client,
             bucket=config["bucket"],
@@ -574,31 +615,31 @@ def main(config_path: Path) -> None:
         config["satellite"],
     )
 
-    processed = 0
+    processed = skipped = 0
 
     for source in files:
         try:
-            local_netcdf = download_goes_file(
-                s3_client=s3_client,
-                source=source,
-                output_dir=output_dir,
-                overwrite=config["overwrite"],
-            )
+            output_path = raster_path(config, source.start_time)
+            if not config["overwrite"] and output_path.exists() and output_path.stat().st_size > 0:
+                skipped += 1                      # GeoTIFF already written: no download, no re-rasterize
+                processed += 1
+                continue
 
-            output_path = (
-                output_dir
-                / "rasters"
-                / config["satellite"]
-                / f"{source.start_time:%Y}"
-                / f"{source.start_time:%m}"
-                / (
-                    f"fdcc_fire_mask_"
-                    f"{source.start_time:%Y%m%dT%H%M%SZ}.tif"
+            nc = None if config["overwrite"] else local_netcdf(config, source)
+            downloaded = nc is None
+            if nc is None:
+                if s3_client is None:
+                    LOG.warning("No local NetCDF for %s (input.local_only); skipped", source.filename)
+                    continue
+                nc = download_goes_file(
+                    s3_client=s3_client,
+                    source=source,
+                    output_dir=output_dir,
+                    overwrite=config["overwrite"],
                 )
-            )
 
             rasterize_fdcc_mask(
-                netcdf_path=local_netcdf,
+                netcdf_path=nc,
                 output_path=output_path,
                 bbox=config["bbox"],
                 resolution_degrees=config["resolution_degrees"],
@@ -610,6 +651,8 @@ def main(config_path: Path) -> None:
 
             LOG.info("Wrote %s", output_path)
             processed += 1
+            if downloaded and config["delete_netcdf"] and output_path.exists():
+                nc.unlink(missing_ok=True)
 
         except Exception as exc:
             LOG.exception(
@@ -619,7 +662,7 @@ def main(config_path: Path) -> None:
                 exc,
             )
 
-    LOG.info("Completed %d of %d FDCC files.", processed, len(files))
+    LOG.info("Completed %d of %d FDCC files (%d already rasterized).", processed, len(files), skipped)
 
 
 if __name__ == "__main__":
