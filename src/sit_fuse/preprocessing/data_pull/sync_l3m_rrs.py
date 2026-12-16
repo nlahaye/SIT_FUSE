@@ -52,6 +52,7 @@ import logging
 import re
 import shutil
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -262,23 +263,57 @@ def looks_valid(path: Path) -> bool:
         return False
 
 
-def download(urls: list[str], staging: Path, threads: int) -> dict[str, Path]:
-    """Download URLs into staging; return {file_name: path} for verified files."""
+def _fetch(urls: list[str], staging: Path, threads: int) -> None:
     import earthaccess
+    try:
+        earthaccess.download(urls, local_path=str(staging), threads=threads)
+    except Exception as exc:                                  # transient HTTP / session errors: retried below
+        log.warning("  download batch error (%d files): %s", len(urls), exc)
 
-    if not urls:
-        return {}
-    staging.mkdir(parents=True, exist_ok=True)
-    earthaccess.download(urls, local_path=str(staging), threads=threads)
-    ok: dict[str, Path] = {}
+
+def _verified(urls: list[str], staging: Path, ok: dict[str, Path]) -> list[str]:
+    """Move verified files into ok; return the URLs still missing (invalid partial files removed)."""
+    missing = []
     for u in urls:
         fname = u.rsplit("/", 1)[-1]
         p = staging / fname
         if p.exists() and looks_valid(p):
             ok[fname] = p
         else:
-            log.error("  download failed or invalid: %s", fname)
             p.unlink(missing_ok=True)
+            missing.append(u)
+    return missing
+
+
+def download(urls: list[str], staging: Path, threads: int, retries: int = 3, wait: float = 30.0) -> dict[str, Path]:
+    """Download URLs into staging; return {file_name: path} for verified files.
+
+    A batch can fail as a whole (expired session, server or network error), so missing or invalid files are retried
+    up to `retries` rounds, one file per request, after a fresh login and an increasing wait.
+    """
+    import earthaccess
+
+    if not urls:
+        return {}
+    staging.mkdir(parents=True, exist_ok=True)
+    ok: dict[str, Path] = {}
+    _fetch(urls, staging, threads)
+    missing = _verified(urls, staging, ok)
+    for r in range(1, retries + 1):
+        if not missing:
+            break
+        log.warning("  %d of %d files missing or invalid; retry %d/%d in %.0f s", len(missing), len(urls), r,
+                    retries, wait * r)
+        time.sleep(wait * r)
+        try:
+            earthaccess.login()                               # refresh the session (netrc / env)
+        except Exception as exc:
+            log.warning("  Earthdata re-login failed: %s", exc)
+        for u in missing:
+            _fetch([u], staging, 1)
+        missing = _verified(missing, staging, ok)
+    for u in missing:
+        log.error("  download failed or invalid after %d retries: %s", retries, u.rsplit("/", 1)[-1])
     return ok
 
 
@@ -360,7 +395,7 @@ def sync_instrument(inst: Instrument, root: Path, args) -> list[Event]:
     def process(batch: list[str], remote: dict[str, str], kind: str):
         for i in range(0, len(batch), args.chunk):
             chunk = batch[i:i + args.chunk]
-            got = download([remote[fn] for fn in chunk], staging, args.threads)
+            got = download([remote[fn] for fn in chunk], staging, args.threads, args.retries, args.retry_wait)
             for fn in chunk:
                 if fn not in got:
                     events.append(Event(inst.key, "failed", fn, "", f"{kind} download failed"))
@@ -463,6 +498,12 @@ def parse_args(argv=None):
                    help="Where NEW files go inside each instrument dir (replacements stay beside the NRT file)")
     p.add_argument("--threads", type=int, default=4, help="Parallel downloads")
     p.add_argument("--chunk", type=int, default=50, help="Files per download batch")
+    p.add_argument("--retries", type=int, default=3,
+                   help="Retry rounds for files missing or invalid after a batch (one file per request)")
+    p.add_argument("--retry-wait", type=float, default=30.0, help="Seconds before retry round r (x r)")
+    p.add_argument("--max-failed-frac", type=float, default=0.02,
+                   help="Exit 0 with a warning when at most this fraction of the attempted downloads failed "
+                        "(they stay missing and are fetched by the next run); instrument errors always exit 1")
     p.add_argument("--staging-name", default=".l3m_staging", help="Temp subdirectory name")
     p.add_argument("--report", default=None, help="CSV report path (default: ./l3m_rrs_sync_<timestamp>.csv)")
     p.add_argument("--notify-webhook", help="Incoming-webhook URL to receive the summary (Slack etc.)")
@@ -526,7 +567,24 @@ def main(argv=None) -> int:
     print("\n" + summary + f"\nFull report: {report.resolve()}")
     if args.notify_webhook:
         notify_webhook(args.notify_webhook, summary)
-    return 1 if any(e.action == "failed" for e in events) else 0
+    return exit_code(events, args.max_failed_frac)
+
+
+def exit_code(events: list[Event], max_failed_frac: float) -> int:
+    """1 on instrument errors or a failed fraction above max_failed_frac, else 0 (residual failures warned)."""
+    failed = [e for e in events if e.action == "failed"]
+    if any(not e.file for e in failed):                       # instrument-level error
+        return 1
+    if not failed:
+        return 0
+    tried = len(failed) + sum(e.action in ("downloaded_std", "downloaded_nrt", "replaced_nrt") for e in events)
+    frac = len(failed) / max(tried, 1)
+    if frac <= max_failed_frac:
+        log.warning("%d of %d downloads failed (%.2f%% <= %.2f%%); they stay missing and are fetched by the next run",
+                    len(failed), tried, 100 * frac, 100 * max_failed_frac)
+        return 0
+    log.error("%d of %d downloads failed (%.2f%% > %.2f%%)", len(failed), tried, 100 * frac, 100 * max_failed_frac)
+    return 1
 
 
 if __name__ == "__main__":
