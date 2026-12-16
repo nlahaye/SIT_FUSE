@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import re
@@ -276,6 +277,13 @@ def thin(recs, every):
             seen.add(k)
             out.append(r)
     return out
+
+
+def files_digest(files):
+    """Short digest of a head-export file list. It is part of the export-shard command, so a shard whose file list
+    changed (e.g. new or different matchup scenes) gets a new launcher hash and reruns; export-shard still exports
+    only the scenes whose head outputs are missing."""
+    return hashlib.sha1(json.dumps([str(f) for f in files]).encode()).hexdigest()[:12]
 
 
 def head_name(rec):
@@ -994,7 +1002,8 @@ class Sweep:
                     cfgp = self.export_cfg(arm, s, entries[k:k + n], hd, self.adir(arm, s) / f"export_{k // n:03d}.yaml")
                     enc_heads.append({"arm": arm, "sensor": s, "shard": k // n,
                                       "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep export-shard "
-                                             f"--cfg {q(cfgp)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
+                                             f"--cfg {q(cfgp)} --train-dir {q(str(self.train_dir))} --py {q(self.py)} "
+                                             f"--files-digest {files_digest(entries[k:k + n])}",
                                       "need0": self.tok("smoke", arm, s), "prov0": self.tok("heads", arm, s)})
                 n0 = -(-len(entries) // n)
                 for k in range(0, len(entries_ev), n):          # evaluation-only days: export_eval_###.yaml
@@ -1002,7 +1011,8 @@ class Sweep:
                                            self.adir(arm, s) / f"export_eval_{k // n:03d}.yaml")
                     enc_heads.append({"arm": arm, "sensor": s, "shard": n0 + k // n,
                                       "run": f"{cd}{q(self.py)} -m {MOD}.plan_encoder_sweep export-shard "
-                                             f"--cfg {q(cfgp)} --train-dir {q(str(self.train_dir))} --py {q(self.py)}",
+                                             f"--cfg {q(cfgp)} --train-dir {q(str(self.train_dir))} --py {q(self.py)} "
+                                             f"--files-digest {files_digest(entries_ev[k:k + n])}",
                                       "need0": self.tok("smoke", arm, s), "prov0": self.tok("heads", arm, s)})
                 self.report.append(f"  {arm}/{s}: {len(entries)} head-output scenes in {n0} export shards"
                                    + (f" + {len(entries_ev)} evaluation-only scenes in {-(-len(entries_ev) // n)} "
@@ -1351,6 +1361,9 @@ def cmd_export_shard(a):
     cfg = read(a.cfg)
     out = Path(cfg["output_dir"])
     files = cfg.get("files") or []
+    if a.files_digest and files_digest(files) != a.files_digest:
+        print(f"export-shard {a.cfg}: file list differs from the plan (digest {files_digest(files)} != "
+              f"{a.files_digest}); the config was rewritten by a newer plan, exporting its current list")
     def done(f):
         b = os.path.basename(str(_first(f)))
         return (out / f"{b}.head_outputs.tif").exists() or (out / f"{b}.head_outputs.empty").exists()
@@ -1418,6 +1431,7 @@ def main(argv=None):
     e.add_argument("--train-dir", required=True)
     e.add_argument("--py", default="python")
     e.add_argument("--force", action="store_true")
+    e.add_argument("--files-digest", default=None, help="digest of the planned file list (launcher rerun key)")
     f = sub.add_parser("refresh-train")
     f.add_argument("registry")
     f.add_argument("--sensor", required=True)
