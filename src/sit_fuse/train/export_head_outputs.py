@@ -467,6 +467,50 @@ def select_input_files(cfg: dict, sf_yaml: dict) -> list:
 # tiles per forward pass for tiled encoders when head_export.tile_batch_size is not set
 TILE_BATCH_MAX = 256
 
+# GPU errors that a smaller forward pass (or native convolutions instead of cuDNN) can avoid. "Unable to find a valid
+# cuDNN algorithm" is usually cuDNN failing to get workspace memory on a busy GPU, so it is treated like an OOM.
+_GPU_ERRORS = ("out of memory", "cudnn", "cublas_status_alloc_failed", "cuda error: an illegal memory access")
+_GPU_STATE = {"chunk": None}      # forward-pass size that worked; kept for the rest of the process
+GPU_MIN_CHUNK = 8                 # below this, cuDNN is disabled instead of splitting further
+
+
+def _gpu_error(err: BaseException) -> bool:
+    return any(k in str(err).lower() for k in _GPU_ERRORS)
+
+
+def head_distributions_adaptive(model, x: torch.Tensor, cfg: dict):
+    """head_distributions over x in forward passes that fit the GPU: on a GPU memory / cuDNN error the pass size is
+    halved (down to GPU_MIN_CHUNK, kept for later batches), then cuDNN is disabled for the process (native CUDA
+    convolutions). Other errors, CPU runs and failures after both fallbacks are raised as before."""
+    n = int(x.shape[0])
+    step = min(n, _GPU_STATE["chunk"] or n)
+    out, i = [], 0
+    while i < n:
+        xb = x[i:i + step]
+        try:
+            r = head_distributions(model, xb, cfg)
+        except RuntimeError as err:                       # torch.OutOfMemoryError is a RuntimeError
+            if xb.device.type != "cuda" or not _gpu_error(err):
+                raise
+            torch.cuda.empty_cache()
+            msg = str(err).splitlines()[0]
+            if step > GPU_MIN_CHUNK:
+                step = max(GPU_MIN_CHUNK, step // 2)
+                _GPU_STATE["chunk"] = step
+                LOG.warning("GPU error on a forward pass of %d samples (%s); retrying with %d", xb.shape[0], msg, step)
+                continue
+            if torch.backends.cudnn.enabled:
+                torch.backends.cudnn.enabled = False
+                LOG.warning("GPU error at %d samples per pass (%s); cuDNN disabled for this process, using native "
+                            "CUDA convolutions", step, msg)
+                continue
+            raise
+        if r is None:
+            return None
+        out.append(r)
+        i += int(xb.shape[0])
+    return out[0] if len(out) == 1 else np.concatenate(out, axis=0)
+
 
 def run(cfg: dict) -> None:
     sf_yaml = read_yaml(cfg["sit_fuse_yaml"])
@@ -477,6 +521,12 @@ def run(cfg: dict) -> None:
     model = prep_model(sf_yaml)
     model.eval()
     device = next(model.pretrained_model.parameters()).device
+    if device.type == "cuda":
+        try:                                              # same one-time cuDNN self-check as training (SIT_FUSE_CUDNN)
+            from sit_fuse.compute_resources import check_cudnn
+            check_cudnn()
+        except ImportError:
+            pass
 
     files = select_input_files(cfg, sf_yaml)
     georef_cfg = cfg.get("georef", {}) or {}
@@ -509,7 +559,7 @@ def run(cfg: dict) -> None:
         chunks, tile_hw = [], None
         for xb in loader:
             x = xb[0].to(device=device, dtype=torch.float32)
-            rows = head_distributions(model, x, ex)
+            rows = head_distributions_adaptive(model, x, ex)
             if rows is None:
                 raise RuntimeError(f"Heir_DC.forward returned None for a batch of {base}")
             if x.ndim == 4:
