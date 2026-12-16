@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-14
+
+### Added
+- `sit_fuse.tracking`: probabilistic object tracking across experts and scales. Superlevel objects with split-tree
+  persistence (`objects`), cross-expert cluster crosswalk with Sinkhorn / Gromov-Wasserstein couplings
+  (`correspond`), motion providers none / ot / wind / ot+wind (optical_flow is a placeholder) with GEO parallax
+  (`motion`), track association with split / merge / unobserved / reappear events (`associate`), and
+  fire_spread_compare-compatible metrics and exports (`metrics`, `run_tracking`). Tests in `tests/test_tracking.py`.
+
+### Changed
+- `matchup_splits`: event windows take an optional `pattern` (regex on the scene name) for events that overlap in time;
+  `stratify.group_by_event` makes one split group per event and day; `assign_groups` entries can name a whole event or
+  `event@day`. Tests in `tests/test_matchup_splits_events.py`.
+- `datasets/scene_split`: `split.pin_space` pins whole spatial units (e.g. held-out events) to a role. Tests in
+  `tests/test_scene_split_pin_space.py`.
+
+### Added
+- `train/propose_invalid_clusters.py`: proposes the UQ `invalid_clusters` list from full_geo cluster rasters and their
+  inputs (fill / off-disk, edge, out-of-range, striping fractions per joint cluster); writes a report, a proposal
+  (accept + review) and, once, an accepted `invalid_clusters` file for `from_uq_config`. Tests in
+  `tests/test_propose_invalid_clusters.py`.
+
+- `sit_fuse.qc`: scene QC with a shared accepted / restricted / rejected status model (`status`), channel QC
+  (saturation, dead / striped detectors, SNR, spectral-shape checks; `channel_qc`), polarization QC (DoLP range,
+  angular consistency, unpolarized-target checks; `polarization_qc`), registration and geolocation QC with withheld
+  tie-point error (`registration`, `geolocation_qc`), and an acceptance ledger (`ledger`: X.csv, X_scenes.csv,
+  X_summary.json).
+- `sit_fuse.matchups.footprint`: footprint-aware matchups (sensor footprint, time offset, unknown vs negative labels).
+- `sit_fuse.evaluation.reference_eval`: per-reference Brier / ECE / AUPRC / recall with grouped bootstrap intervals,
+  reliability curves, paired differences.
+- `sit_fuse.uq_experiments.sensitivity`: registration-shift, timing, reference and model sensitivity with ranked
+  limitation sources.
+- `sit_fuse.fusion`: instrument experts across spectral / spatial / temporal lenses (`experts`), grid alignment
+  (`align`), N-expert fusion with a gated log pool and mixture, scored together (`run_expert_fusion`, stages
+  times / align / sample / fit / apply / evaluate), and product experts: isotonic calibration of existing products with
+  grouped-bootstrap q05 / q95 (`product_expert`).
+- `sit_fuse.staging`: gate evaluation from YAML checks; writes `<gate>.passed` only when every blocking check passes
+  (`gates`); file-level lineage and hashes (`lineage`).
+- Tests: `tests/test_expert_fusion_pipeline.py`, `tests/test_product_expert.py`.
+
 ## [X.Y.Z] - 2022-MM-DD
 
 ### Added 

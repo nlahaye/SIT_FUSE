@@ -47,3 +47,18 @@ References:
 * LaHaye, N.; Easley, A.; Yun, K.; Lee, H.; Linstead, E.; Garay, M.J.; Kalashnikova, O.V. Development and Application of Self-Supervised Machine Learning for Smoke Plume and Active Fire Identification from the Fire Influence on Regional to Global Environments and Air Quality Datasets. _Remote Sens._ 2025, _17_, 1267. [https://doi.org/10.3390/rs17071267](https://doi.org/10.3390/rs17071267)&#x20;
 * Lahaye, N., Garay, M. J., Bue, B., El-Askary, H., Linstead, E. “A Quantitative Validation of Multi-Modal Image Fusion and Segmentation for Object Detection and Tracking”. Remote Sens. 2021, 13, 2364. [https://doi.org/10.3390/rs13122364](https://doi.org/10.3390/rs13122364)
 * Lahaye, N., Ott, J., Garay, M. J., El-Askary, H., and Linstead, E., “Multi-modal object tracking and image fusion with unsupervised deep learning,” IEEE Journal of Selected Topics in Applied Earth Observations and Remote Sensing, vol. 12, no. 8, pp. 3056-3066, Aug. 2019, doi: [https://doi.org/10.1109/JSTARS.2019.2920234](https://doi.org/10.1109/JSTARS.2019.2920234)
+
+## Staged evaluation and instrument-expert fusion
+
+General modules used by campaign workflows (e.g. `sitfuse-firesmoke` FIREX-AQ 2019): `sit_fuse.qc` (channel,
+polarization, registration and geolocation QC, acceptance ledger), `sit_fuse.matchups`, `sit_fuse.evaluation`,
+`sit_fuse.uq_experiments`, `sit_fuse.fusion` (N instrument experts, gated log pool and mixture, product
+calibration), and `sit_fuse.staging` (gates that block downstream jobs, lineage).
+
+`sit_fuse.tracking` follows probabilistic objects (smoke plumes, fire fronts) through time and across experts:
+superlevel-set objects with split-tree persistence, a cross-expert cluster crosswalk (Sinkhorn /
+Gromov-Wasserstein), motion from optimal transport and / or wind with GEO parallax, and track association with
+split, merge, unobserved and reappear events. Run with
+`python -m sit_fuse.tracking.run_tracking tracking.yaml --stage objects|crosswalk|motion|tracks|updates|evaluate|all`;
+finished outputs are skipped. Exports (`mask_<t>.tif`, `tracks.gpkg`) load in fire_spread_compare. An optical-flow
+motion provider is reserved for later integration.
