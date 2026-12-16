@@ -1059,10 +1059,15 @@ def run_data_prep(yml_conf):
 
 
 
+	scaler = None
 	if os.path.exists(scaler_fname):
 		scaler = load(scaler_fname)
 		scaler_train = False
-	else:
+		if not _scaler_is_fitted(scaler):
+			# left by an earlier run that found no valid samples: refit instead of failing in transform
+			print("WARNING: " + scaler_fname + " is not fitted (stale from a failed run); refitting")
+			scaler = None
+	if scaler is None:
 		scaler, scaler_train = get_scaler(scaler_type)
  
 	subset_training = yml_conf["encoder"]["subset_training"]
@@ -1089,12 +1094,34 @@ def run_data_prep(yml_conf):
 	#	np.save(os.path.join(out_dir, "train_indices"), x2.train_indices)
 		
 
+	if x2.data is None or np.asarray(x2.data).ndim < 2 or np.asarray(x2.data).shape[0] == 0:
+		# do not leave an empty train_data / unfitted scaler behind: a rerun would load them as if valid
+		raise RuntimeError("run_data_prep: no valid training samples; nothing saved to " + out_dir)
+	if x2.scaler is not None and bool(scale_data) and not _scaler_is_fitted(x2.scaler):
+		raise RuntimeError("run_data_prep: scaler was not fitted (no valid pixels reached it); nothing saved")
+
 	np.save(os.path.join(out_dir, "train_data.indices"), x2.targets)
 	np.save(os.path.join(out_dir, "train_data"), x2.data) 
  
 	#Save scaler
 	with open(os.path.join(out_dir, "encoder_scaler.pkl"), "wb") as f:
 		dump(x2.scaler, f, True, pickle.HIGHEST_PROTOCOL)
+
+
+def _scaler_is_fitted(scaler):
+	"""True when a scikit-learn style scaler has been fitted (or is not a scikit-learn estimator)."""
+	try:
+		from sklearn.utils.validation import check_is_fitted
+		from sklearn.exceptions import NotFittedError
+	except ImportError:
+		return True
+	try:
+		check_is_fitted(scaler)
+		return True
+	except NotFittedError:
+		return False
+	except TypeError:          # not an estimator (custom scaler object)
+		return True
 
 
 def run_data_prep_from_scene_arr(): #yml_conf):
