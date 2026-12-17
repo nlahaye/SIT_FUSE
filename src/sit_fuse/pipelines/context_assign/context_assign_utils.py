@@ -83,6 +83,43 @@ def class_compare(yml_conf, zonal_hist_fpath = None, tiered = False):
 
     return classes
 
+def weak_class_compare(yml_conf):
+    """Weak-supervision alternative to zonal_hist + class_compare (context_assignment.method: weak).
+
+    context_assignment: {method: weak, config: <weak_assign yaml>, variant: E3, model: <cluster_maps key>}
+                    or  {method: weak, instrument: master, target: fire[, context_file: <yaml>]}  ($WP9_CONTEXT)
+    Fits the footprint-consistent assigner (skipped when already fitted) and returns the clusters whose
+    P(context | cluster) clears pixel_agreement_thresh (lower bound, plus uncertain ones when accept_uncertain).
+    """
+    import pandas as pd
+    from sit_fuse.weak import run_weak_assign as W
+    from sit_fuse.weak.assign import hard_assignment
+    ca = dict(yml_conf.get("context_assignment") or {})
+    if not ca.get("config"):
+        # context file from a staged package (e.g. sitfuse-firesmoke WP9 wp9/context_assignment.yaml, via
+        # $WP9_CONTEXT): {instrument: {target: {config, variant, ...}}}
+        cf = ca.get("context_file") or os.environ.get("WP9_CONTEXT")
+        if not cf or not os.path.exists(cf):
+            raise RuntimeError("context_assignment.method weak needs config, context_file or $WP9_CONTEXT")
+        entry = ((read_yaml(cf) or {}).get(ca.get("instrument")) or {}).get(ca.get("target"))
+        if not entry:
+            raise RuntimeError("no weak assignment for " + str(ca.get("instrument")) + "/" + str(ca.get("target"))
+                               + " in " + cf)
+        ca = {**entry, **{k: v for k, v in ca.items() if v is not None}, "config": entry["config"]}
+    wcfg = W.load_config(ca["config"])
+    variant = ca.get("variant", "E3")
+    W.stage_index(wcfg)
+    W.stage_fit(wcfg, variant)
+    model = ca.get("model") or next(iter(wcfg.get("cluster_maps") or {}))
+    tab_path = W._out(wcfg, variant, "assignment_" + str(model) + ".csv")
+    if not os.path.exists(tab_path):
+        raise RuntimeError("weak context assignment produced no table for " + str(model) + "; see " + tab_path)
+    sure, unc = hard_assignment(pd.read_csv(tab_path), float(yml_conf.get("pixel_agreement_thresh", 0.51)),
+                                bool(yml_conf.get("accept_uncertain", False)))
+    print("Weak context assignment (" + variant + "):", len(sure), "clusters,", len(unc), "uncertain")
+    return [float(c) for c in sure]
+
+
 def update_config_tiered_zonal_hist(yml_conf, training_conf, config_dict, tile_tier):
 
     config_dict_ret = copy.deepcopy(config_dict)
@@ -118,17 +155,22 @@ def run_context_assign_experiment(yml_conf):
     #print("Generating geolocated products")
     #run_geotiff_gen(config_dict)
 
+    weak = (yml_conf.get("context_assignment") or {}).get("method") == "weak"
     #For now, this must be manually generated
-    zonal_hist_conf = read_yaml(yml_conf["zonal_hist_config"])
+    zonal_hist_conf = read_yaml(yml_conf["zonal_hist_config"]) if (not weak or "tile_tiers" in yml_conf) else None
  
     print("Generating geolocated products")
     run_geotiff_gen(config_dict)
  
-    print("Generating zonal hist") 
-    zonal_hist_fname, _ = run_zonal_histogram(zonal_hist_conf)
+    if weak:
+        print("Running weak-supervision pixel-level class assignment")
+        classes = weak_class_compare(yml_conf)
+    else:
+        print("Generating zonal hist") 
+        zonal_hist_fname, _ = run_zonal_histogram(zonal_hist_conf)
 
-    print("Running pixel-level class assignment")
-    classes = class_compare(yml_conf, zonal_hist_fname, tiered = False)
+        print("Running pixel-level class assignment")
+        classes = class_compare(yml_conf, zonal_hist_fname, tiered = False)
 
     #Add generated class list to config 
     config_dict["context"]["clusters"] = classes

@@ -5,9 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 2026-12-14
+## [Unreleased] - 2026-12-17
 
 ### Added
+- `sit_fuse.transfer`: reuse of a trained SIT-FUSE expert on another platform with the same spectral design (e.g.
+  GOES-18 ABI -> GOES-17 / GOES-16 ABI). `spectral` (bands used by a model from its config, nominal / SRF band
+  equivalence, missing-band check), `domain_shift` (input SMD / KS / out-of-range fraction, cluster-head JS
+  divergence and unseen-cluster fraction, per-stratum reports, low / moderate / high level), `recalibrate`
+  (Platt / temperature / isotonic on the target calibration split, identity when too few pixels or a non-positive
+  slope; raster application keeps tags), `skill_card` (transfer_ok / recalibrate / not_transferable / unscored,
+  JSON + Markdown card), `production` (build_production_run config for the target inputs, geo raster listing).
+- `sit_fuse.qc.channel_periods`: known channel-degradation periods as QC rules (absolute ranges, daily windows with
+  per-band half-widths, block or flag), checked against the bands a model uses (GOES-17 loop-heat-pipe 2019).
+- `sit_fuse.weak`: weak supervision of fine-scale cluster maps from fallible coarse products. Footprint operators
+  (PSF, coverage, sub-pixel fraction channel), per-reference error models with presets (ABI FDC, VIIRS / MODIS /
+  Landsat active fire, HMS, ADP, pixel labels), footprint-consistent Dawid-Skene assignment with a Beta prior
+  (`assign`), registration / parallax shift search, label super-resolution (`lsr`), persistence self-training
+  (`self_train`), synthetic known-error recovery (`synthetic`) and reference-aware evaluation (size-bin skill,
+  calibration by regime, risk-coverage, disagreement audit). CLI `run_weak_assign` with stages
+  index / fit / apply (sharded) / synthetic / evaluate / summary, variants E0 (resampled, majority, previous labels),
+  E1-E3, E4 patch model, E5 self-training, teacher-drop ablations; finished outputs are skipped.
+- Context assignment `method: weak` (`context_assign_utils.weak_class_compare`): the weak-supervision assignment
+  replaces zonal_hist + class_compare; config from `context_assignment.config`, `context_file` or `$WP9_CONTEXT`.
 - `sit_fuse.tracking`: probabilistic object tracking across experts and scales. Superlevel objects with split-tree
   persistence (`objects`), cross-expert cluster crosswalk with Sinkhorn / Gromov-Wasserstein couplings
   (`correspond`), motion providers none / ot / wind / ot+wind (optical_flow is a placeholder) with GEO parallax

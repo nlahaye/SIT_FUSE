@@ -1,0 +1,98 @@
+# Weak-supervision context assignment (sit_fuse.weak.run_weak_assign). One config per instrument x target.
+#   python -m sit_fuse.weak.run_weak_assign weak_assign.example.yaml --stage all
+# Every stage skips completed outputs; --force recomputes.
+out_dir: /data/firex2019/wp/wp9/fire/master
+target: fire
+seed: 0
+
+# SIT-FUSE cluster GeoTIFFs (full_geo). Several models (e.g. encoder seeds / cluster counts) add a model-spread term.
+cluster_maps:
+  dbn_800: "/data/firex2019/uq/master/**/*800clusters.zarr.full_geo.tif"
+cluster_band: 1
+cluster_nodata: [-1]
+invalid_clusters: []          # e.g. artifact clusters accepted from propose_invalid_clusters
+
+splits: {test_days: [2019-08-08], calibration_days: [2019-08-07], default: train}
+fit_splits: [train, calibration]
+eval_splits: [test]
+# scenes_csv / pairs_csv: optional precomputed tables (columns model, path, scene, scene_time, split, group, event)
+
+references:
+  fdcc_fire:                  # ABI FDC (fallible teacher): mask codes + Area fraction sidecar from eo-data-pull
+    glob: "/data/firex2019/raw/FDCC/**/fdcc_fire_mask_*Z.tif"
+    role: teacher
+    value_map: {10: POS, 11: POS, 12: POS, 13: POS, 14: POS, 15: POS, 30: POS, 31: POS, 32: POS, 33: POS,
+                34: POS, 35: POS, 100: NEG}
+    default: UNKNOWN
+    fraction_sidecar: _area_fraction
+    max_dt_minutes: 5
+    error_model: {preset: abi_fdc}            # f50 / f95 / c priors; fit: [a, b, c] by default
+    psf_sigma: 0.35                           # PSF in coarse-pixel units (null = box footprint)
+    min_cover: 0.5
+    geo_satellite_lon: -137.2                 # parallax prior for E3
+    derived_from: [abi_g17, abi_g16]
+  viirs_fire:
+    glob: "/data/firex2019/wp/refs_src/viirs_fire/*.tif"
+    role: teacher
+    value_map: {7: POS, 8: POS, 9: POS, 3: NEG, 5: NEG}
+    default: UNKNOWN
+    max_dt_minutes: 10
+    error_model: {preset: viirs_af}
+    derived_from: [viirs_snpp, viirs_noaa20]
+  fired_fire_master:          # previous SIT-FUSE labels (Fire-D, zenodo 15428368): E0 baseline, not a judge here
+    glob: "/data/firex2019/raw/FIRED/x/MASTER/Fire/*.fire.tif"
+    role: baseline
+    match: stem
+    derived_from: [master]
+  planet_fire:                # independent fine reference (3 m PlanetScope masks)
+    glob: "/data/firex2019/raw/FIRED/x/Planet/Fire/*.fire.tif"
+    role: independent
+    max_dt_minutes: 20
+    min_pos_frac: 0.5
+    derived_from: [planet]
+  landsat_af:                 # HLS L30 active fire (sitfuse_firesmoke.firex.hls_active_fire), tri-state
+    glob: "/data/firex2019/wp/refs_src/landsat_af/*.tif"
+    role: independent
+    tristate: true
+    max_dt_minutes: 30
+    derived_from: [landsat8]
+
+variants:
+  E0_resampled: {kind: resampled, teachers: [fdcc_fire]}
+  E0_majority: {kind: majority, teachers: [fdcc_fire, viirs_fire]}
+  E0_previous: {kind: product, glob: "/data/firex2019/raw/FIRED/x/MASTER/Fire/*.fire.tif",
+                value_map: {1: POS, 0: NEG}}
+  E1: {kind: weak, teachers: [fdcc_fire, viirs_fire], fit_error: false}
+  E2: {kind: weak, teachers: [fdcc_fire, viirs_fire], fit_error: true}
+  E3: {kind: weak, teachers: [fdcc_fire, viirs_fire], fit_error: true,
+       alignment: {grid_m: [-1500, -750, 0, 750, 1500], sd_m: 1000, parallax: {height_m: 0}}}
+  E5: {kind: self_train, base: E3, teachers: [fdcc_fire, viirs_fire], fit_error: true, error_models_from: E3,
+       t_hi: 0.8, t_lo: 0.05, min_frames: 3, min_object_px: 4, weight: 0.3, pseudo_noise: 0.05,
+       alignment: {grid_m: [-1500, -750, 0, 750, 1500], sd_m: 1000}}
+  E4: {kind: patch, teachers: [fdcc_fire, viirs_fire], error_models_from: E3,
+       inputs: "/data/firex2019/wp2/geotiff/master/*.tif", bands: null, n_members: 5, epochs: 30, gpu: true}
+
+ablations:
+  drop_each_teacher: [E3]     # adds E3_minus_fdcc_fire, E3_minus_viirs_fire
+
+fit: {max_cells_per_observation: 200000}
+uncertainty:
+  n_boot: 20
+  prior_swaps:                # label-noise part: refit with shifted reference priors
+    - {fdcc_fire: {det_shift: 0.3}}
+    - {fdcc_fire: {det_shift: -0.3}}
+    - {fdcc_fire: {commission_factor: 2.0}}
+    - {viirs_fire: {det_shift: 0.3}}
+assignment: {pos: 0.5, neg: 0.1}
+
+evaluation:
+  independent: [planet_fire, landsat_af]
+  size_bins: [0.0, 1.0e-9, 0.01, 0.05, 0.2, 0.5, 1.0000001]
+  max_pixels_per_scene: 200000
+  min_regime_n: 50
+  n_boot: 200
+gate:
+  max_ece: 0.1
+  subpixel_bins: ["(0,0.01]", "(0.01,0.05]"]
+  min_refs_beaten: 1
+  synthetic: {n_scenes: 4}
