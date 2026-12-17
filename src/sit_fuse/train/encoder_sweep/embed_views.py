@@ -685,7 +685,22 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if a.cmd in ("export", "export-cross", "cost"):     # encoder forward passes: same cuDNN check as training /
+        _cudnn_check()                                  # head export (SIT_FUSE_CUDNN=0 disables cuDNN)
     {"export": cmd_export, "export-cross": cmd_export_cross, "pair": cmd_pair, "cost": cmd_cost}[a.cmd](a)
+
+
+def _cudnn_check():
+    """sit_fuse.compute_resources.check_cudnn when a GPU is visible: honours SIT_FUSE_CUDNN (0 = cuDNN off) and
+    otherwise disables cuDNN if a test convolution fails (e.g. cuDNN >= 9.11 on V100 / SM 7.0)."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return
+        from sit_fuse.compute_resources import check_cudnn
+    except ImportError:
+        return
+    check_cudnn()
 
 
 if __name__ == "__main__":
