@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - 2026-12-17
 
 ### Added
+- `sit_fuse.evaluation.point_obs`: point observations (ground networks, in-situ monitors) against probability
+  rasters: `label_points` (OR-of-AND threshold rules -> tri-state), `sample_rasters` (nearest product in time,
+  center / max / mean within a radius, any CRS), `monotonic_skill` (Spearman / Kendall with a grouped bootstrap,
+  binned mean p, monotonicity violations), `point_skill_table`. Tests in `tests/test_point_obs.py`.
 - `sit_fuse.transfer`: reuse of a trained SIT-FUSE expert on another platform with the same spectral design (e.g.
   GOES-18 ABI -> GOES-17 / GOES-16 ABI). `spectral` (bands used by a model from its config, nominal / SRF band
   equivalence, missing-band check), `domain_shift` (input SMD / KS / out-of-range fraction, cluster-head JS
