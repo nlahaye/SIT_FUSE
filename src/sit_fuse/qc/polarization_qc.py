@@ -66,9 +66,14 @@ def run_polarization_qc(bands: dict[str, dict[str, np.ndarray]], rules: Polariza
     for name, d in bands.items():
         I = np.asarray(d["I"], float)
         ok = np.isfinite(I)
+        fp = ok.copy()                       # footprint: terrain-projected L1B2 fills the raster outside the swath
+        for k in ("Q", "U"):
+            if d.get(k) is not None:
+                fp |= np.isfinite(np.asarray(d[k], float))
         if "mask" in d and d["mask"] is not None:
             ok &= np.asarray(d["mask"], bool)
-        r = dict(band=name, polarized="Q" in d and "U" in d, mask_frac=1 - ok.mean(), frac_neg_I=np.nan,
+        mfrac = 1 - ok.sum() / fp.sum() if fp.any() else 1.0
+        r = dict(band=name, polarized="Q" in d and "U" in d, mask_frac=float(mfrac), frac_neg_I=np.nan,
                  frac_dolp_gt1=np.nan, dolp_supplied_diff=np.nan, ipol_rel_diff=np.nan, aolp_range_ok=True,
                  dolp_noise=np.nan, dolp_median=np.nan)
         r["frac_neg_I"] = float((I[ok] < 0).mean()) if ok.any() else np.nan

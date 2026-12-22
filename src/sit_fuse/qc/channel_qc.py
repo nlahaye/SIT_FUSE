@@ -57,6 +57,9 @@ class ChannelRules:
     registration_max_pixels: int = 512                 # centre crop used for interband registration
     required_channels: list = field(default_factory=list)   # names; any bad -> scene rejected
     max_bad_frac_for_restricted: float = 0.5            # more channels bad than this -> rejected
+    footprint_relative: bool = True        # fractions over the sensed footprint, not the (map-projected) raster
+    max_spectral_spacing_nm: float = 30.0  # spectral spike / join checks only for spectrometer-like sampling
+    night_sza_deg: float = 85.0            # reflective channels -> low_information when the scene is this dark
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "ChannelRules":
@@ -73,9 +76,14 @@ def _line_offsets(band, ok, axis):
     b = np.where(ok, band, np.nan)
     if axis == 1:
         b, ok = b.T, ok.T
-    fill = np.where(ok, b, np.nanmedian(b) if ok.any() else 0.0)
-    nb = (uniform_filter1d(fill, 9, axis=0, mode="nearest") * 9 - fill) / 8.0
-    resid = np.where(ok, fill - nb, np.nan)
+    okf = ok.astype(float)
+    bz = np.where(ok, b, 0.0)
+    # mean of the valid pixels among the 8 neighbouring lines (normalised convolution): swath edges and fill
+    # outside the footprint do not create line offsets
+    s9 = uniform_filter1d(bz, 9, axis=0, mode="nearest") * 9 - bz
+    n9 = uniform_filter1d(okf, 9, axis=0, mode="nearest") * 9 - okf
+    nb = np.where(n9 > 0.5, s9 / np.maximum(n9, 1e-9), np.nan)
+    resid = np.where(ok & np.isfinite(nb), bz - nb, np.nan)
     cnt = ok.sum(axis=1)
     keep = cnt >= max(8, 0.25 * ok.shape[1])
     if keep.sum() < 16:
@@ -117,12 +125,30 @@ def _noise_sigma(band, ok):
     return float(np.median(np.abs(v - np.median(v))) * 1.4826 / np.sqrt(2.0))
 
 
-def _spectral_checks(med_spec, wl, joins_nm, rules):
+def _spectral_checks(med_spec, wl, joins_nm, rules, kinds=None):
+    """Spikes / join steps of the scene-median spectrum. Only over reflective channels and only when their
+    sampling is spectrometer-like (median spacing <= max_spectral_spacing_nm): for discrete-band imagers
+    (MASTER / eMAS / ABI) the second difference across band gaps and radiance units is not a defect."""
     n = len(med_spec)
     spike = np.zeros(n)
     jump = np.zeros(n)
     if wl is None or n < 5:
         return spike, jump
+    refl = np.array([k != "emissive" for k in (kinds or [""] * n)]) & np.isfinite(wl)
+    if refl.sum() < 5:
+        return spike, jump
+    if np.median(np.diff(np.sort(wl[refl]))) > rules.max_spectral_spacing_nm:
+        return spike, jump
+    idx = np.where(refl)[0]
+    sp, jp = _spectral_core(np.asarray(med_spec, float)[idx], wl[idx], joins_nm)
+    spike[idx], jump[idx] = sp, jp
+    return spike, jump
+
+
+def _spectral_core(med_spec, wl, joins_nm):
+    n = len(med_spec)
+    spike = np.zeros(n)
+    jump = np.zeros(n)
     order = np.argsort(wl)
     s = np.asarray(med_spec, float)[order]
     sec = np.full(n, np.nan)
@@ -146,7 +172,7 @@ def _spectral_checks(med_spec, wl, joins_nm, rules):
 
 
 def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules | dict | None = None,
-                   stable=None, joins_nm=None) -> dict[str, Any]:
+                   stable=None, joins_nm=None, sza=None) -> dict[str, Any]:
     """
     cube: (C, H, W) float array. channels: list of per-channel dicts with optional keys
       name, wavelength_nm, kind (reflective | emissive | polarization | other), n_detectors, saturation,
@@ -167,6 +193,22 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
     have_wl = np.isfinite(wl).sum() >= 5
     rows, med_spec = [], []
     valid_masks = []
+    # sensed footprint: pixels where any channel holds a finite, non-fill value. Ortho / terrain-projected
+    # airborne lines (AVIRIS ort_img, AirMSPI L1B2) fill most of their north-up raster outside the swath.
+    fp = np.zeros((H, W), bool)
+    for i, ch in enumerate(channels):
+        b = cube[i]
+        g = np.isfinite(b)
+        for fv in tuple(ch.get("fill_values", rules.fill_values) or ()):
+            g &= ~np.isclose(b, fv)
+        fp |= g
+    if not rules.footprint_relative or not fp.any():
+        fp = np.ones((H, W), bool)
+    nfp = float(fp.sum())
+    night = False
+    if sza is not None:
+        z = np.asarray(sza, float)
+        night = bool(np.isfinite(z).any() and np.nanmedian(z) > rules.night_sza_deg)
     for i, ch in enumerate(channels):
         b = cube[i]
         vmin = ch.get("valid_min", rules.valid_min)
@@ -189,10 +231,12 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
         snr = med / sigma if sigma and np.isfinite(sigma) and sigma > 0 else np.nan
         stripe, det_pow, stripe_axis = _line_profile_stats(b, ok, ch.get("n_detectors"))
         med_spec.append(med)
+        def fr(m):
+            return float((m & fp).sum() / nfp)
         rows.append(dict(channel=i, name=names[i], wavelength_nm=wl[i], kind=ch.get("kind", ""),
-                         frac_nonfinite=nonfin.mean(), frac_fill=isfill.mean(), frac_below_min=low.mean(),
-                         frac_above_max=(high & ~sat).mean(), frac_saturated=sat.mean(),
-                         frac_invalid=invalid.mean(), frac_valid=ok.mean(), median=med, noise_sigma=sigma,
+                         frac_nonfinite=fr(nonfin), frac_fill=fr(isfill), frac_below_min=fr(low),
+                         frac_above_max=fr(high & ~sat), frac_saturated=fr(sat),
+                         frac_invalid=fr(invalid), frac_valid=fr(ok), median=med, noise_sigma=sigma,
                          snr=snr, striping_ratio=stripe, striping_axis=stripe_axis, detector_power=det_pow,
                          min=float(np.nanmin(b[ok])) if ok.any() else np.nan,
                          max=float(np.nanmax(b[ok])) if ok.any() else np.nan,
@@ -200,7 +244,8 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
                          required=bool(ch.get("required", names[i] in rules.required_channels))))
         del n
     df = pd.DataFrame(rows)
-    spike, jump = _spectral_checks(med_spec, wl if have_wl else None, joins_nm, rules)
+    kinds = [c.get("kind", "") for c in channels]
+    spike, jump = _spectral_checks(med_spec, wl if have_wl else None, joins_nm, rules, kinds)
     df["spectral_spike_z"] = spike
     df["join_step"] = jump
     absorb = np.zeros(C, bool)
@@ -219,20 +264,31 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
     r0, c0 = (H - m) // 2, (W - m) // 2
     crop = (slice(r0, r0 + m), slice(c0, c0 + m))
     st = None if stable is None else np.asarray(stable, bool)[crop]
+    # emissive bands are registered to an emissive reference: reflective vs thermal scenes differ in content
+    # (smoke is bright in the visible, fire in the MWIR) and the correlation peak between them is not a shift
+    grp = ["emissive" if k == "emissive" else "reflective" for k in kinds]
+    refs = {grp[ref_i]: ref_i}
+    for g in set(grp) - set(refs):
+        cand = df[(df.frac_valid > 0.5) & ~df.in_absorption_window & (np.array(grp) == g)]
+        refs[g] = int(cand.snr.fillna(-1).idxmax()) if len(cand) else None
     shifts = []
     for i in range(C):
-        if i == ref_i or m < 32:
-            shifts.append((0.0, 0.0, np.inf if i == ref_i else 0.0))
+        r_i = refs.get(grp[i])
+        if i == r_i or r_i is None or m < 32:
+            shifts.append((0.0, 0.0, np.inf if i == r_i else 0.0))
             continue
-        a = np.where(valid_masks[ref_i][crop], cube[ref_i][crop], np.nan)
+        a = np.where(valid_masks[r_i][crop], cube[r_i][crop], np.nan)
         b = np.where(valid_masks[i][crop], cube[i][crop], np.nan)
         shifts.append(R.phase_correlation(a, b, st, st, max_shift=max(4, int(4 * rules.max_interband_shift_px))))
     dy = np.array([s[0] for s in shifts], float)
     dx = np.array([s[1] for s in shifts], float)
     conf = np.array([s[2] for s in shifts], float) >= rules.min_registration_ratio
-    if conf.sum() >= 3:
-        # consensus frame: a misregistered reference would otherwise make every other band look shifted
-        dy, dx = dy - np.nanmedian(dy[conf]), dx - np.nanmedian(dx[conf])
+    for g in set(grp):
+        k = conf & (np.array(grp) == g)
+        if k.sum() >= 3:
+            # consensus frame: a misregistered reference would otherwise make every other band look shifted
+            gm = np.array(grp) == g
+            dy[gm], dx[gm] = dy[gm] - np.nanmedian(dy[k]), dx[gm] - np.nanmedian(dx[k])
     df["reg_dy_px"] = dy
     df["reg_dx_px"] = dx
     df["reg_peak_ratio"] = [s[2] for s in shifts]
@@ -259,6 +315,10 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
         reg_conf = r.reg_peak_ratio >= rules.min_registration_ratio
         if reg_conf and r.reg_shift_px > rules.max_interband_shift_px:
             why.append(f"interband shift {r.reg_shift_px:.2f} px")
+        if night and r.kind != "emissive":
+            status.append(LOW_INFO)
+            reasons.append("night (solar zenith > %g)" % rules.night_sza_deg + (": " + "; ".join(why) if why else ""))
+            continue
         if why:
             status.append(BAD)
         elif r.in_absorption_window:
@@ -269,7 +329,7 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
             why.append(f"saturation kept as censored signal ({r.frac_saturated:.4f})")
         else:
             status.append(GOOD)
-        if not reg_conf and r.channel != ref_i and m >= 32:
+        if not reg_conf and r.channel not in refs.values() and m >= 32:
             why.append("interband registration unconfirmed (weak peak)")
         reasons.append("; ".join(why))
     df["status"] = status
@@ -294,4 +354,5 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
                           drop_channel_names=list(bad.name),
                           low_information_channels=list(df[df.status == LOW_INFO].name),
                           censored_channels=list(df[df.status == CENSORED].name),
-                          n_channels=C, registration_reference=names[ref_i])}
+                          n_channels=C, registration_reference=names[ref_i], footprint_frac=nfp / (H * W),
+                          night=night)}
