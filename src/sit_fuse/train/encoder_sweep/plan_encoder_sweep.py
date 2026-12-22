@@ -1041,6 +1041,8 @@ class Sweep:
                 for c in j["cases"]:
                     c["heads_tok"] = self.tok("check", *uq_pipes[c["pipe"]]["_k"])
                 j["needs"] = ["{heads_tok}"]
+            if j["name"] in ("infer_merge", "evaluate", "compare"):
+                j["priority"] = 2        # finish a model before the next arms' inference, so its rasters can be removed
             j["id_keys"] = list(dict.fromkeys(list(j.get("id_keys") or []) + ["pipe"]))
         jobs += plan["jobs"]
         launcher = plan["launcher"]
@@ -1102,7 +1104,7 @@ class Sweep:
         on_sp = {"on": ["sensor", "product"]}
         jobs += [self.job("layers", lay, cpus=int(A.get("layer_cpus", 2)), priority=1),
                  self.job("layers_merge", lay_m, cpus=1, after=[dict(on_sp, name="layers")]),
-                 self.job("phys_sample", samp, cpus=2, after=[{"name": "infer_merge", "on": ["pipe"]}]),
+                 self.job("phys_sample", samp, cpus=2, priority=2, after=[{"name": "infer_merge", "on": ["pipe"]}]),
                  self.job("phys_composites", comp, cpus=2, after=[{"name": "phys_sample", "on": ["arm", "sensor", "product"]}]),
                  self.job("phys_stratify", strat, cpus=4, after=[dict(on_sp, name="phys_sample")]),
                  self.job("phys_conditional", cond, cpus=int(A.get("conditional_cpus", 8)),
