@@ -53,3 +53,23 @@ def test_polarization_mask_fraction_over_footprint():
         a[out] = np.nan
     r = run_polarization_qc({"660": dict(I=I, Q=Q, U=U)}, {})
     assert r["bands"].mask_frac.iloc[0] < 0.01
+
+
+def test_striping_needs_amplitude_against_noise():
+    cube, _, _ = _scene(C=3)
+    H = cube.shape[1]
+    weak = np.tile((np.arange(H) % 2 * 0.01)[:, None], (1, cube.shape[2]))   # ratio high, amplitude ~0.02 sigma
+    strong = np.tile((np.arange(H) % 2 * 3.0)[:, None], (1, cube.shape[2]))  # 6 sigma stripes
+    cube[0] += weak
+    cube[1] += strong
+    r = run_channel_qc(cube, [dict(name=f"b{i}") for i in range(3)], {})
+    st = dict(zip(r["channels"].name, r["channels"].status))
+    assert st["b0"] != "bad" and st["b1"] == "bad", r["channels"][["name", "striping_ratio", "striping_amplitude"]]
+
+
+def test_ipol_is_polarized_radiance_not_intensity():
+    rng = np.random.default_rng(3)
+    I = 1 + rng.random((64, 64))
+    Q, U = 0.08 * I, 0.06 * I
+    r = run_polarization_qc({"660": dict(I=I, Q=Q, U=U, IPOL=np.hypot(Q, U), DOLP=np.hypot(Q, U) / I)}, {})
+    assert r["bands"].ipol_rel_diff.iloc[0] < 1e-6 and r["scene"]["status"] == "accepted", r["bands"].T

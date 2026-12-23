@@ -47,6 +47,7 @@ class ChannelRules:
     max_saturated_frac: float = 0.01       # ... or saturated (unless saturation_is_signal)
     min_snr: float | None = 3.0            # bad below this (None: report only)
     max_striping_ratio: float = 4.0        # anisotropy of per-line offsets (row vs column lines)
+    min_striping_amplitude: float = 0.5    # ... and line-offset std / pixel noise sigma above this (visible stripes)
     max_detector_power: float = 0.25       # fraction of line-profile spectral power at the detector period
     max_spectral_spike: float = 6.0        # robust z of |second difference| of the median spectrum
     max_join_step: float = 0.15            # relative step across a spectrometer join
@@ -96,11 +97,11 @@ def _line_profile_stats(band, ok, n_det):
     Striping as anisotropy of per-line offsets: var(row-line offsets) / var(column-line offsets) and the inverse.
     Natural scenes are roughly isotropic (ratio ~1); detector / scan-line striping inflates one direction.
     Detector power = fraction of the line-offset spectrum at the detector period harmonics.
-    Returns (ratio, detector_power, striped axis).
+    Returns (ratio, detector_power, striped axis, std of the striped-axis offsets).
     """
     o_r, o_c = _line_offsets(band, ok, 0), _line_offsets(band, ok, 1)
     if o_r is None or o_c is None:
-        return 0.0, 0.0, ""
+        return 0.0, 0.0, "", 0.0
     vr, vc = np.var(o_r) + 1e-20, np.var(o_c) + 1e-20
     ratio, axis, prof = (vr / vc, "rows", o_r) if vr >= vc else (vc / vr, "cols", o_c)
     det_pow = 0.0
@@ -113,7 +114,7 @@ def _line_profile_stats(band, ok, n_det):
             idx = {int(np.argmin(np.abs(f - k / n_det))) for k in range(1, n_det // 2 + 1)}
             idx.discard(0)
             det_pow = max(det_pow, float(sum(P[i] for i in idx) / max(P[1:].sum(), 1e-20)))
-    return float(ratio), det_pow, axis
+    return float(ratio), det_pow, axis, float(np.std(prof))
 
 
 def _noise_sigma(band, ok):
@@ -229,7 +230,8 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
         sigma = _noise_sigma(b, ok)
         med = float(np.median(b[ok])) if ok.any() else np.nan
         snr = med / sigma if sigma and np.isfinite(sigma) and sigma > 0 else np.nan
-        stripe, det_pow, stripe_axis = _line_profile_stats(b, ok, ch.get("n_detectors"))
+        stripe, det_pow, stripe_axis, stripe_std = _line_profile_stats(b, ok, ch.get("n_detectors"))
+        stripe_amp = stripe_std / sigma if sigma and np.isfinite(sigma) and sigma > 0 else 0.0
         med_spec.append(med)
         def fr(m):
             return float((m & fp).sum() / nfp)
@@ -238,6 +240,7 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
                          frac_above_max=fr(high & ~sat), frac_saturated=fr(sat),
                          frac_invalid=fr(invalid), frac_valid=fr(ok), median=med, noise_sigma=sigma,
                          snr=snr, striping_ratio=stripe, striping_axis=stripe_axis, detector_power=det_pow,
+                         striping_amplitude=stripe_amp,
                          min=float(np.nanmin(b[ok])) if ok.any() else np.nan,
                          max=float(np.nanmax(b[ok])) if ok.any() else np.nan,
                          saturation_is_signal=bool(ch.get("saturation_is_signal", False)),
@@ -304,9 +307,12 @@ def run_channel_qc(cube, channels: list[dict] | None = None, rules: ChannelRules
             why.append(f"saturated {r.frac_saturated:.3f}")
         if rules.min_snr is not None and np.isfinite(r.snr) and r.snr < rules.min_snr and not r.in_absorption_window:
             why.append(f"snr {r.snr:.1f}")
-        if r.striping_ratio > rules.max_striping_ratio:
-            why.append(f"striping {r.striping_ratio:.1f} ({r.striping_axis})")
-        if r.detector_power > rules.max_detector_power:
+        # a ratio alone flags clean scenes: when the cross-direction offsets are ~0 any tiny line offset gives a
+        # large ratio. Stripes must also be large against the pixel noise to matter.
+        visible = r.striping_amplitude > rules.min_striping_amplitude
+        if r.striping_ratio > rules.max_striping_ratio and visible:
+            why.append(f"striping {r.striping_ratio:.1f} ({r.striping_axis}, amplitude {r.striping_amplitude:.2f})")
+        if r.detector_power > rules.max_detector_power and visible:
             why.append(f"detector-period power {r.detector_power:.2f}")
         if abs(r.spectral_spike_z) > rules.max_spectral_spike and not r.in_absorption_window:
             why.append(f"spectral spike z={r.spectral_spike_z:.1f}")
