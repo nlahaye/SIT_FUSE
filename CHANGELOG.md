@@ -8,3 +8,4 @@
   - New `sza` argument: when the median solar zenith > `night_sza_deg` (85), reflective channels are `low_information` ("night"), not bad.
 - sit_fuse.qc.polarization_qc: masked fraction over the footprint of I / Q / U, not the raster.
 - tests/test_qc_footprint.py: rotated-footprint, discrete-band, night and polarization-footprint cases.
+- Striping / detector-period power: a channel is bad only when the line-offset anisotropy exceeds `max_striping_ratio` and the std of the line offsets exceeds `min_striping_amplitude` (default 0.5) times the pixel noise sigma. The ratio alone flagged clean scenes whose cross-direction offsets are ~0. New channel column `striping_amplitude`.
