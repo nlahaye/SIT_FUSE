@@ -9,3 +9,4 @@
 - sit_fuse.qc.polarization_qc: masked fraction over the footprint of I / Q / U, not the raster.
 - tests/test_qc_footprint.py: rotated-footprint, discrete-band, night and polarization-footprint cases.
 - Striping / detector-period power: a channel is bad only when the line-offset anisotropy exceeds `max_striping_ratio` and the std of the line offsets exceeds `min_striping_amplitude` (default 0.5) times the pixel noise sigma. The ratio alone flagged clean scenes whose cross-direction offsets are ~0. New channel column `striping_amplitude`.
+- polarization_qc: `ipol_rel_diff` compares IPOL with the Stokes polarized radiance sqrt(Q^2 + U^2) (relative to I). It compared IPOL with I, which differ by the factor DOLP, so every polarized band would fail once Q / U were read.

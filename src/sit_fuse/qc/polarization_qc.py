@@ -90,9 +90,12 @@ def run_polarization_qc(bands: dict[str, dict[str, np.ndarray]], rules: Polariza
                 k = okp & np.isfinite(ds)
                 r["dolp_supplied_diff"] = float(np.median(np.abs(ds[k] - dolp[k]))) if k.any() else np.nan
             if d.get("IPOL") is not None:
+                # IPOL is the polarized radiance I x DOLP = sqrt(Q^2 + U^2) (AirMSPI L1B2), not I: compare it with
+                # the Stokes-derived polarized radiance, relative to I so dark pixels do not blow the ratio up
                 ip = np.asarray(d["IPOL"], float)
-                k = ok & np.isfinite(ip) & (I > 0)
-                r["ipol_rel_diff"] = float(np.median(np.abs(I[k] - ip[k]) / I[k])) if k.any() else np.nan
+                k = okp & np.isfinite(ip)
+                pol = np.hypot(Q, U)
+                r["ipol_rel_diff"] = float(np.median(np.abs(pol[k] - ip[k]) / I[k])) if k.any() else np.nan
             if d.get("AOLP") is not None:
                 a = np.asarray(d["AOLP"], float)
                 a = a[np.isfinite(a)]
