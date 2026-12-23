@@ -1,0 +1,26 @@
+# GOES-18 ABI-L2-FDCC pull template for eval_events (time_range, overwrite and the output / mask settings are set per
+# reference in eval_events.smoke_fire.yaml). Existing GeoTIFFs are skipped before any download; NetCDFs already on
+# disk (output.directory or input.local_raw_dirs, layout raw/noaa-goes18/YYYY/DDD/) are reused.
+goes:
+  satellite: goes18
+time_range:
+  start: "2024-07-17T00:00:00Z"
+  end: "2024-07-23T23:59:59Z"
+bbox:                       # TEMPO / GOES fire domain (same as the ADP and VIIRS pulls)
+  min_lon: -125.45
+  min_lat: 31.31
+  max_lon: -101.98
+  max_lat: 49.01
+raster:
+  resolution_degrees: 0.02
+mask:
+  mode: binary              # binary (FDCC fire = 1) | raw (FDC Mask codes kept, int16, NoData -1)
+  fire_codes: [10, 11, 12, 13, 14, 15, 30, 31, 32, 33, 34, 35]
+  output_nodata: -1
+input:
+  local_raw_dirs: []
+  local_only: false
+output:
+  directory: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/goes_fdcc_fire
+  delete_netcdf: false
+overwrite: false

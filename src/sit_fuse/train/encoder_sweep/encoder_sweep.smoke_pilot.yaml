@@ -17,6 +17,7 @@ rep_taxonomy: /home/nlahaye/Rep_Taxonomy
 python: python
 plan_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/plan/encoder_sweep.plan.yaml
 baseline_arm: dbn_prod
+evaluation_tag: ev1
 
 launcher:
   state_dir: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/launch
@@ -35,6 +36,9 @@ window:
     park_fire_2024: {start: 2024-07-25, end: 2024-07-31}
     la_fires_2025: {start: 2025-01-07, end: 2025-01-13}
     oregon_2026: {start: 2026-07-15, end: 2026-07-21}    # CHECK: 2026 holdout / calibration days in the matchups
+    durkee_2024:  {start: 2024-07-17, end: 2024-07-23, eval_only: true}
+    line_2024:    {start: 2024-09-06, end: 2024-09-13, eval_only: true}
+    gifford_2025: {start: 2025-08-02, end: 2025-08-10, eval_only: true}
 
 # Encoder training days of the retrained arms (default: window). Days with a holdout or calibration scene of any
 # product of the sensor are always removed (train.exclude_splits), so with the pinned LA splits the trainable LA
@@ -63,8 +67,10 @@ sensors:
     file_date: {regex: "_s(\\d{7})", format: "%Y%j"}
     every_minutes: 30                       # window matchups thinned to one scene per 30 min (per product / event)
     products:
-      smoke: {uq_config: goes18/g18_uq_config_smoke_recal.yaml}   # CHECK: recalibrated smoke config name
-      fire: {uq_config: goes18/g18_uq_config_fire.yaml}
+      smoke: {uq_config: goes18/g18_uq_config_smoke_recal.yaml,
+              matchup_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events/matchups/goes_smoke.merged.yaml}
+      fire:  {uq_config: goes18/g18_uq_config_fire.yaml,
+              matchup_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events/matchups/goes_fire.merged.yaml}
     tiled_overrides: {}
     arm_overrides: {}
     # Sequence arms (rtdbn): previous scans = same satellite, nearest start time, in the current file's directory.
@@ -87,7 +93,7 @@ sensors:
     data_pull:
       enabled: true
       puller: goes
-      days: [train, window]                        # [train, window] to also fill evaluation-window days
+      days: [train] #, window]                        # [train, window] to also fill evaluation-window days
       archive_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data          # GeoTIFFs (checked first, written here)
       clip_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/clip_nc              # clipped per-band NetCDFs (temporary)
       template: /home/nlahaye/SIT_FUSE/src/sit_fuse/config/preprocess/colocate_and_resample/fuse_goes_tempo_3.yaml  # CHECK
@@ -110,8 +116,14 @@ sensors:
     export_template: export_config.example.yaml
     file_date: {regex: "(\\d{8})T", format: "%Y%m%d"}
     products:
-      smoke: {uq_config: uq_config.example.yaml}
-      fire: {uq_config: uq_config.example.fire.yaml}
+      smoke: {uq_config: uq_config.example.yaml,
+              matchup_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events/matchups/tempo_smoke.merged.yaml}
+      fire:
+        uq_config: uq_config.example.fire.yaml
+        matchup_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events/matchups/tempo_fire.merged.yaml
+        uq_overrides:
+          evaluation.references.feds_loose: {value_map: {0: 0, 1: 1}, nodata_values: [255]}
+
     tiled_overrides:
       encoder: {subset_training: 5000}       # 16 x 16 x 1778 tiles: keep the tile subset in RAM
     # Optional third training source (train.sources: [..., glob]): every L1 scene on the train days, not only the
@@ -324,7 +336,7 @@ uq:
   features_shards: 4
   inference_shards: 4
   resources: {features: 2, train: 6, train_workers: 6, infer: 2, evaluate: 2}
-  overrides: {}                             # dotted keys applied to every arm UQ config
+  overrides: {compute.num_workers: 2}                             # dotted keys applied to every arm UQ config
 
 export:
   files_per_shard: 24
@@ -412,6 +424,7 @@ analysis:
     rt_cpus: 8
     seed_floor: [dbn_seed1, dbn_win]
     cross_sensor: {enabled: true, sensors: [tempo, goes], max_dt_minutes: 10, max_km: 3.0}
+    #cross_sensor: {enabled: false, sensors: [tempo, goes], max_dt_minutes: 10, max_km: 3.0} 
 
 bench:                                      # exclusive (whole-node) timing of head export, after everything
   enabled: true

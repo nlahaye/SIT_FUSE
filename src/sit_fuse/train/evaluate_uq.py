@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import resource
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +77,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sit_fuse.train.classifier_utils import load_json, load_yaml
 
 from sf_uq_utils import (
+    EPS,
     ABSTAIN,
     OUT_NODATA,
     LabelLevels,
@@ -84,9 +86,7 @@ from sf_uq_utils import (
     reference_target_cfg,
     align_reference,
     decide,
-    hard_metrics,
     pixel_area_km2,
-    probability_metrics,
     read_head_outputs,
     reliability_table,
     risk_coverage,
@@ -133,6 +133,80 @@ def _target_cfg(cfg, name=None):
     return reference_target_cfg(cfg, name)
 
 
+# ---------------------------------------------------------------------------
+# Compact pixel storage and single-sort helpers (long holdouts: hundreds of scenes x 300k pixels)
+# ---------------------------------------------------------------------------
+
+def _f32(a):
+    """float32 copy when it holds the values exactly (float32 rasters), else the array unchanged."""
+    b = a.astype(np.float32)
+    return b if np.array_equal(b, a, equal_nan=True) else a
+
+
+def _lab(a):
+    """Class labels (-1 = not observed) in the smallest signed type that holds them."""
+    a = np.asarray(a)
+    small = a.size == 0 or (a.min() >= -128 and a.max() <= 127)
+    return a.astype(np.int8 if small else np.int32)
+
+
+def _peak_gb():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
+
+
+def hard_metrics(pred, ref, w, n_classes):
+    """sf_uq_utils.hard_metrics with the weighted confusion matrix counted directly (same values, no label sorting)."""
+    pred, ref, C = np.asarray(pred), np.asarray(ref), int(n_classes)
+    w = np.asarray(w, dtype=np.float64)
+    ok = (pred >= 0) & (pred < C) & (ref >= 0) & (ref < C)
+    if not ok.all():
+        pred, ref, w = pred[ok], ref[ok], w[ok]
+    cm = np.bincount(ref.astype(np.int64) * C + pred, weights=w, minlength=C * C).reshape(C, C)
+    out, ious, f1s = {}, [], []
+    for c in range(C):
+        tp = cm[c, c]
+        fp, fn = cm[:, c].sum() - tp, cm[c, :].sum() - tp
+        f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else np.nan
+        iou = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else np.nan
+        out[f"class_{c}"] = {"precision": tp / (tp + fp) if tp + fp > 0 else np.nan,
+                             "recall": tp / (tp + fn) if tp + fn > 0 else np.nan, "f1": f1, "iou": iou}
+        if c > 0:
+            ious.append(iou)
+            f1s.append(f1)
+    out["target_macro_f1"] = float(np.nanmean(f1s)) if np.isfinite(f1s).any() else np.nan
+    out["target_macro_iou"] = float(np.nanmean(ious)) if np.isfinite(ious).any() else np.nan
+    out["confusion_matrix_weighted"] = cm.tolist()
+    return out
+
+
+def reference_metrics(P, ref, w, C, threshold):
+    """sf_uq_utils.probability_metrics against the reference only (no soft-target duplicate, no one-hot matrices)."""
+    wn = w / w.sum()
+    p_ref = P[np.arange(ref.size), ref]
+    res = {"nll_vs_reference": float(-(wn * np.log(np.clip(p_ref, EPS, 1.0))).sum())}
+    del p_ref
+    res["brier_vs_reference"] = float(sum((wn * (P[:, c] - (ref == c)) ** 2).sum() for c in range(C)))
+    del wn
+    res["hard_vs_reference"] = hard_metrics(decide(P, threshold), ref, w, C)
+    res["reliability"], eces = {}, []
+    for c in range(1 if C == 2 else 0, C):
+        tab, ece = reliability_table(P[:, c], (ref == c).astype(np.float64), w)
+        res["reliability"][f"class_{c}"] = {"ece_vs_reference": ece, "table_vs_reference": tab}
+        eces.append(ece)
+    res["classwise_ece_vs_reference"] = float(np.mean(eces))
+    return res
+
+
+def _auroc_sorted(u, y, w):
+    """Weighted AUROC of y against scores u that are already in ascending order (ties count half)."""
+    last = np.flatnonzero(np.r_[u[1:] != u[:-1], True])
+    tp = np.r_[0.0, np.cumsum(w * y)[last]]
+    fp = np.r_[0.0, np.cumsum(w * (1 - y))[last]]
+    # positives at or below a score, against negatives at the score
+    pos_above = tp[-1] - 0.5 * (tp[1:] + tp[:-1])
+    return float((np.diff(fp) * pos_above).sum() / (tp[-1] * fp[-1]))
+
+
 LEVEL_KEY = "consensus_level"   # d["refs"] key: primary labels at the consensus level
 
 
@@ -155,13 +229,13 @@ def add_level_reference(d, levels):
     covered, seen = level_coverage(d, levels)
     d["level_covered"], d["level_refs_seen"] = covered, seen
     if not covered:
-        d["refs"]["_cons"] = np.full(prim.size, -1)
-        d["refs"][LEVEL_KEY] = np.full(prim.size, -1)
+        d["refs"]["_cons"] = np.full(prim.size, -1, dtype=np.int8)
+        d["refs"][LEVEL_KEY] = np.full(prim.size, -1, dtype=np.int8)
         return d
-    labels = [d["refs"].get(n, np.full(prim.size, -1)) for n in levels.names]
+    labels = [d["refs"].get(n, np.full(prim.size, -1, dtype=np.int8)) for n in levels.names]
     cons = combine_consensus(labels, levels.require_all_observed)
-    d["refs"]["_cons"] = cons
-    d["refs"][LEVEL_KEY] = levels.level_reference(prim, levels.levels(prim, cons), "consensus")
+    d["refs"]["_cons"] = _lab(cons)
+    d["refs"][LEVEL_KEY] = _lab(levels.level_reference(prim, levels.levels(prim, cons), "consensus"))
     return d
 
 
@@ -217,7 +291,7 @@ def conflict_strata(d, levels, C):
         for u, a in d["unc"].items():
             ok = m & np.isfinite(a)
             if ok.any():
-                r[f"mean_{u}"] = float(np.average(a[ok], weights=w[ok]))
+                r[f"mean_{u}"] = float(np.average(a[ok].astype(np.float64), weights=w[ok]))
         out[k] = r
     return out
 
@@ -260,11 +334,11 @@ def sample_scene(sc, max_pixels, rng, C):
     P = sc["P"].reshape(-1, C)[idx]
     P = P / np.clip(P.sum(axis=1, keepdims=True), 1e-12, None)
     d = {"P": P, "w": np.full(idx.size, w_scale),
-         "pred": sc["pred"].ravel()[idx],
-         "unc": {u: a.ravel()[idx] for u, a in sc["unc"].items()},
-         "quant": {c: {q: a.ravel()[idx] for q, a in qs.items()} for c, qs in sc["quant"].items()},
-         "flag": None if sc["flag"] is None else sc["flag"].ravel()[idx],
-         "refs": {k: r.ravel()[idx].astype(int) for k, r in sc["refs"].items()}}
+         "pred": _lab(sc["pred"].ravel()[idx]),
+         "unc": {u: _f32(a.ravel()[idx]) for u, a in sc["unc"].items()},
+         "quant": {c: {q: _f32(a.ravel()[idx]) for q, a in qs.items()} for c, qs in sc["quant"].items()},
+         "flag": None if sc["flag"] is None else _f32(sc["flag"].ravel()[idx]),
+         "refs": {k: _lab(r.ravel()[idx]) for k, r in sc["refs"].items()}}
     return d
 
 
@@ -286,26 +360,37 @@ def _take(d, idx, scale=1.0):
             "refs": {k: v[idx] for k, v in d["refs"].items()}}
 
 
-def concat(parts):
+def concat(parts, refs=None, share=False):
+    """
+    Pooled pixels of several scenes. refs: reference names to keep (default all).
+    share: free each scene's own arrays as they are pooled and leave views of the
+    pooled arrays in their place, so scenes and pool take the memory of one copy.
+    """
     if not parts:
         return None
     # ordered (first-scene order) rather than set order, so output row order does not depend on PYTHONHASHSEED
     ukeys = [k for k in parts[0]["unc"] if all(k in p["unc"] for p in parts)]
-    rkeys = list(dict.fromkeys(k for p in parts for k in p["refs"]))
+    rkeys = [k for k in dict.fromkeys(k for p in parts for k in p["refs"]) if refs is None or k in refs]
     qkeys = [k for k in parts[0]["quant"] if all(k in p["quant"] for p in parts)] \
         if all(p["quant"] for p in parts) else []
     n = [p["P"].shape[0] for p in parts]
+    ends = np.cumsum(n)
+
+    def join(dicts, key, fill=None):
+        a = np.concatenate([d[key] if key in d else np.full(k, fill, dtype=np.int8) for d, k in zip(dicts, n)])
+        if share:
+            for d, e, k in zip(dicts, ends, n):
+                if key in d:
+                    d[key] = a[e - k:e]
+        return a
+
     return {
-        "P": np.concatenate([p["P"] for p in parts]),
-        "w": np.concatenate([p["w"] for p in parts]),
-        "pred": np.concatenate([p["pred"] for p in parts]),
-        "thr": (np.concatenate([p["thr"] for p in parts])
-                if all(p.get("thr") is not None for p in parts) else None),
-        "unc": {k: np.concatenate([p["unc"][k] for p in parts]) for k in ukeys},
-        "quant": {c: {q: np.concatenate([p["quant"][c][q] for p in parts]) for q in parts[0]["quant"][c]}
-                  for c in qkeys},
-        "flag": (np.concatenate([p["flag"] for p in parts]) if all(p["flag"] is not None for p in parts) else None),
-        "refs": {k: np.concatenate([p["refs"].get(k, np.full(m, -1)) for p, m in zip(parts, n)]) for k in rkeys},
+        "P": join(parts, "P"), "w": join(parts, "w"), "pred": join(parts, "pred"),
+        "thr": join(parts, "thr") if all(p.get("thr") is not None for p in parts) else None,
+        "unc": {k: join([p["unc"] for p in parts], k) for k in ukeys},
+        "quant": {c: {q: join([p["quant"][c] for p in parts], q) for q in parts[0]["quant"][c]} for c in qkeys},
+        "flag": join(parts, "flag") if all(p["flag"] is not None for p in parts) else None,
+        "refs": {k: join([p["refs"] for p in parts], k, -1) for k in rkeys},
     }
 
 
@@ -344,21 +429,18 @@ def brier_decomposition(p, y, w, n_bins=10):
 
 
 def uncertainty_calibration(u, err, implied, w, n_bins=10):
-    """Observed vs model-implied error in equal-weight uncertainty bins."""
-    ok = np.isfinite(u)
-    u, err, implied, w = u[ok], err[ok], implied[ok], w[ok]
-    order = np.argsort(u, kind="stable")
-    u, err, implied, w = u[order], err[order], implied[order], w[order]
+    """Observed vs model-implied error in equal-weight uncertainty bins (finite inputs in ascending order of u)."""
     cw = np.cumsum(w)
     cuts = np.searchsorted(cw, np.linspace(0, cw[-1], n_bins + 1)[1:-1])
     rows, uce = [], 0.0
-    for idx in np.split(np.arange(u.size), cuts):
-        if idx.size == 0:
+    for a, b in zip([0, *cuts], [*cuts, u.size]):
+        if b <= a:
             continue
-        ww = w[idx].sum()
-        r = {"mean_uncertainty": float((w[idx] * u[idx]).sum() / ww),
-             "observed_error": float((w[idx] * err[idx]).sum() / ww),
-             "implied_error": float((w[idx] * implied[idx]).sum() / ww),
+        wb = w[a:b]
+        ww = wb.sum()
+        r = {"mean_uncertainty": float((wb * u[a:b]).sum() / ww),
+             "observed_error": float((wb * err[a:b]).sum() / ww),
+             "implied_error": float((wb * implied[a:b]).sum() / ww),
              "weight": float(ww / cw[-1])}
         uce += r["weight"] * abs(r["observed_error"] - r["implied_error"])
         rows.append(r)
@@ -410,31 +492,51 @@ def selective_metrics(d, ref, C, target_error):
     return out
 
 
-def uncertainty_quality(unc, err, pred, ref, w, C, conf):
+def _risk_coverage_sorted(risk, cov):
+    """sf_uq_utils.risk_coverage from the cumulative risk and coverage of pixels in ascending uncertainty."""
+    aurc = float(np.trapezoid(risk, cov)) if hasattr(np, "trapezoid") else float(np.trapz(risk, cov))
+    return {"aurc": aurc, **{f"risk_at_coverage_{int(c * 100)}": float(risk[np.searchsorted(cov, c)])
+                             for c in (0.5, 0.8, 0.9, 1.0) if np.searchsorted(cov, c) < risk.size}}
+
+
+def uncertainty_quality(unc, err, pred, ref, w, C, conf, mask=None):
+    """unc: {layer: values}; mask selects the pixels that err / pred / ref / w / conf already describe.
+    Layers are expanded to float64 one at a time and sorted once each."""
     res, curves = {}, []
     for name, u in unc.items():
+        u = u if mask is None else u[mask]
         ok = np.isfinite(u)
         if ok.sum() < 10:
             continue
-        uu, ee, ww = u[ok], err[ok], w[ok]
+        uu, ee, ww = u[ok].astype(np.float64), err[ok], w[ok]
         r = {"mean": float(np.average(uu, weights=ww))}
-        if 0 < ee.mean() < 1:
-            r["error_auroc"] = float(roc_auc_score(ee, uu, sample_weight=ww))
-            r["mean_when_correct"] = float(np.average(uu[ee == 0], weights=ww[ee == 0]))
-            r["mean_when_error"] = float(np.average(uu[ee == 1], weights=ww[ee == 1]))
-        r.update(risk_coverage(uu, ee, ww))
         order = np.argsort(uu, kind="stable")
-        cw = np.cumsum(ww[order]) / ww.sum()
+        mixed = 0 < ee.mean() < 1
+        if mixed:
+            right = ee == 0
+            r["error_auroc"] = None                      # filled below; keeps the output key order
+            r["mean_when_correct"] = float(np.average(uu[right], weights=ww[right]))
+            r["mean_when_error"] = float(np.average(uu[~right], weights=ww[~right]))
+            del right
+        total = ww.sum()
+        uu, ee, ww = uu[order], ee[order], ww[order]     # ascending uncertainty from here on
+        if mixed:
+            r["error_auroc"] = _auroc_sorted(uu, ee, ww)
+        cum = np.cumsum(ww)
+        risk = np.cumsum(ww * ee) / cum
+        r.update(_risk_coverage_sorted(risk, cum / cum[-1]))
+        cw = cum / total
+        del cum
+        ps, rs = pred[ok][order], ref[ok][order]
         for c in COVERAGES:
             k = min(int(np.searchsorted(cw, c)) + 1, order.size)
-            keep = order[:k]
             r[f"target_macro_iou_at_coverage_{int(c * 100)}"] = hard_metrics(
-                pred[ok][keep], ref[ok][keep], ww[keep], C)["target_macro_iou"]
-        r["calibration"] = uncertainty_calibration(uu, ee, 1.0 - conf[ok], ww)
+                ps[:k], rs[:k], ww[:k], C)["target_macro_iou"]
+        del ps, rs
+        r["calibration"] = uncertainty_calibration(uu, ee, (1.0 - conf[ok])[order], ww)
         res[name] = r
         step = max(1, order.size // 200)
-        risk = np.cumsum(ww[order] * ee[order]) / np.cumsum(ww[order])
-        curves.append(pd.DataFrame({"uncertainty": name, "coverage": cw[::step], "risk": risk[::step]}))
+        curves.append(pd.DataFrame({"uncertainty": name, "coverage": cw[::step].copy(), "risk": risk[::step].copy()}))
     return res, (pd.concat(curves, ignore_index=True) if curves else pd.DataFrame())
 
 
@@ -446,17 +548,11 @@ def evaluate_block(d, ref_key, C, thr, target_error=None, full=True):
     m = ref_all >= 0
     if m.sum() < 10:
         return None, pd.DataFrame()
-    P, ref, w = d["P"][m], ref_all[m], d["w"][m]
+    P, ref, w = d["P"][m], ref_all[m].astype(np.int64), d["w"][m]
     if d.get("thr") is not None:   # per-pixel (group / per-scene) thresholds
         thr = d["thr"][m]
     pred = decide(P, thr)
-    Y = np.eye(C)[ref]
-    out = probability_metrics(P, ref, Y, w, C, threshold=thr)
-    for k in [k for k in out if k.endswith("_vs_soft_target")]:
-        out.pop(k)
-    for c in out.get("reliability", {}).values():
-        c.pop("ece_vs_soft_target", None)
-        c.pop("table_vs_soft_target", None)
+    out = reference_metrics(P, ref, w, C, thr)
     tcls = list(range(1, C)) if C == 2 else list(range(1, C))
     out["threshold_free"], out["brier_decomposition"] = {}, {}
     for c in tcls:
@@ -473,6 +569,7 @@ def evaluate_block(d, ref_key, C, thr, target_error=None, full=True):
                         "mean_normalized_entropy": float(np.average(ent, weights=w)),
                         **{f"var_p{c}": float(np.average((P[:, c] - np.average(P[:, c], weights=w)) ** 2, weights=w))
                            for c in tcls}}
+    del ent
     out["n_pixels"] = int(m.sum())
     out["reference_class_fraction"] = (np.bincount(ref, weights=w, minlength=C) / w.sum()).tolist()
     out["predicted_class_fraction"] = (np.bincount(pred, weights=w, minlength=C) / w.sum()).tolist()
@@ -480,11 +577,11 @@ def evaluate_block(d, ref_key, C, thr, target_error=None, full=True):
     if full:
         err = (pred != ref).astype(int)
         out["uncertainty"], curves = uncertainty_quality(
-            {k: v[m] for k, v in d["unc"].items()}, err, pred, ref, w, C, conf)
+            d["unc"], err, pred, ref, w, C, conf, mask=m)
         out["intervals"] = {}
         for c, qs in d["quant"].items():
             if len(qs) >= 2:
-                lo, hi = qs[min(qs)][m], qs[max(qs)][m]
+                lo, hi = qs[min(qs)][m].astype(np.float64), qs[max(qs)][m].astype(np.float64)
                 out["intervals"][f"class_{c}"] = {"quantiles": [min(qs) / 100, max(qs) / 100],
                                                   **interval_coverage(P[:, c], lo, hi, (ref == c).astype(float), w)}
         sub = {**d, "refs": {ref_key: ref_all}}
@@ -806,6 +903,7 @@ def disagreement_test(d):
         ok = both & np.isfinite(u)
         y = dis[ok].astype(int)
         if 0 < y.mean() < 1:
+            u = u.astype(np.float64)
             out["layers"][k] = {
                 "disagreement_auroc": float(roc_auc_score(y, u[ok], sample_weight=d["w"][ok])),
                 "mean_agree": float(np.average(u[ok][y == 0], weights=d["w"][ok][y == 0])),
@@ -822,6 +920,7 @@ def reference_free_summary(manifest, scenes, prefix, layer_dir, C, cfg, ev, rng,
     for s in scenes:
         sc = load_scene(s, prefix, layer_dir, C, cfg, with_refs=False)
         d = subsample(sample_scene(sc, None, rng, C), n_px, rng)
+        d["unc"] = {k: v.astype(np.float64) for k, v in d["unc"].items()}
         meta = {k: s.get(k) for k in BREAKDOWNS}
         samples.append((meta, d["unc"]))
         row = {"pair_id": s["pair_id"], **meta, "n_valid": int(sc["valid"].sum())}
@@ -963,6 +1062,7 @@ def plot_outputs(out_dir, rel_rows, curves, data, overall, scene_df, C):
         for ax, n in zip(axes[0], names):
             u = data["unc"][n]
             ok = m & np.isfinite(u)
+            u = u.astype(np.float64)
             ax.hist(u[ok & (err == 0)], bins=50, alpha=0.6, density=True, label="correct")
             ax.hist(u[ok & (err == 1)], bins=50, alpha=0.6, density=True, label="error")
             ax.set(title=n, xlabel="value", ylabel="density")
@@ -993,6 +1093,45 @@ def plot_outputs(out_dir, rel_rows, curves, data, overall, scene_df, C):
         fig.tight_layout()
         fig.savefig(out_dir / f"area_class{c}.png", dpi=150)
         plt.close(fig)
+
+
+class _ThresholdCounts:
+    """
+    Binary scores of many thresholds and scene subsets from one pass over the pixels. Pixels of a scene share one
+    weight, so per scene the number of reference positives / negatives with p >= t is enough for every weighted score.
+    """
+
+    def __init__(self, parts, grid, metric):
+        self.grid, self.metric = np.sort(np.asarray(grid, dtype=float)), metric
+        G = self.grid.size
+        self.hit = np.zeros((len(parts), 2, G))          # weighted pixels with p >= grid[j], by reference class
+        self.tot = np.zeros((len(parts), 2))
+        for i, p in enumerate(parts):
+            ref = p["refs"]["primary"]
+            for k, sel in enumerate((ref == 0, ref > 0)):
+                b = np.bincount(np.searchsorted(self.grid, p["P"][sel, 1], side="right"), minlength=G + 1)
+                w = float(p["w"][0]) if p["w"].size else 0.0
+                self.hit[i, k] = w * b[::-1].cumsum()[::-1][1:]
+                self.tot[i, k] = w * b.sum()
+
+    @staticmethod
+    def usable(parts, C):
+        return C == 2 and all(p["w"].size == 0 or p["w"].min() == p["w"].max() for p in parts)
+
+    def score(self, tp, fp, pos):
+        fn = pos - tp
+        den = 2 * tp + fp + fn if self.metric == "f1" else tp + fp + fn
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(den > 0, (2 * tp if self.metric == "f1" else tp) / den, np.nan)
+
+    def select(self, idx):
+        """(threshold, score) of the first grid value with the best score, as select_threshold."""
+        fp, tp = self.hit[idx].sum(axis=0)
+        s = self.score(tp, fp, self.tot[idx, 1].sum())
+        if not np.isfinite(s).any():
+            return 0.5, -1.0
+        j = int(np.nanargmax(np.round(s, 13)))           # equal masks tie; the lowest threshold wins, as before
+        return float(self.grid[j]), float(s[j])
 
 
 def threshold_diagnostics(parts, C, thr, manifest, cfg, ev):
@@ -1037,8 +1176,10 @@ def threshold_diagnostics(parts, C, thr, manifest, cfg, ev):
             LOG.warning("Cutoffs for %s were chosen with %s: discrete holdout metrics (IoU / F1 / areas) are "
                         "optimistic; use threshold_diagnostics transfer_* for an honest estimate.",
                         manifest.get("model"), src)
+    counts = _ThresholdCounts(parts, grid, metric) if _ThresholdCounts.usable(parts, C) else None
     for g in sorted({k for k in keys if k is not None}):
-        sub = concat([p for p, k in zip(parts, keys) if k == g])
+        gidx = np.flatnonzero([k == g for k in keys])
+        sub = concat([{**parts[i], "unc": {}, "quant": {}, "flag": None} for i in gidx], refs=("primary",))
         m = sub["refs"]["primary"] >= 0
         P, ref, w = sub["P"][m], sub["refs"]["primary"][m], sub["w"][m]
         pos = ref != 0
@@ -1048,7 +1189,9 @@ def threshold_diagnostics(parts, C, thr, manifest, cfg, ev):
             continue
         t_app = thr if sub.get("thr") is None else sub["thr"][m]
         score = lambda pred: hard_metrics(pred, ref, w, C)[f"target_macro_{metric}"]
-        if C == 2:
+        if counts is not None:
+            t_or, s_or = counts.select(gidx)
+        elif C == 2:
             t_or, s_or = select_threshold(P[:, 1], ref, w, metric, grid=grid)
         else:
             t_or, s_or = select_threshold_multiclass(P, ref, w, metric, grid=grid)
@@ -1066,11 +1209,32 @@ def threshold_diagnostics(parts, C, thr, manifest, cfg, ev):
             "oracle_threshold": float(t_or), f"oracle_{metric}": float(s_or),
             "chance_f1": float(2 * prev / (1 + prev)),
         }
-        gparts = [p for p, k in zip(parts, keys) if k == g]
+        del sub, P, ref, w, pos, sc, m, t_app
+        gparts = [parts[i] for i in gidx]
         dates = sorted({p["meta"].get("date", "") for p in gparts})
         if len(dates) >= 2:
             preds, refs, ws, ts_ = [], [], [], []
-            for d in dates:
+            if counts is not None:
+                pdate = np.array([p["meta"].get("date", "") for p in gparts])
+                tp = fp = npos = 0.0
+                for d in dates:
+                    tr, te = gidx[pdate != d], gidx[pdate == d]
+                    if not counts.tot[tr, 1].sum() > 0 or not counts.tot[te].sum() > 0:
+                        continue
+                    t_d, _ = counts.select(tr)
+                    j = int(np.searchsorted(counts.grid, t_d))
+                    hit = counts.hit[te][:, :, j].sum(axis=0) if counts.grid[min(j, counts.grid.size - 1)] == t_d \
+                        else None
+                    if hit is None:                      # no finite score on the other dates: t = 0.5 off the grid
+                        c5 = _ThresholdCounts([parts[i] for i in te], [t_d], metric)
+                        hit = c5.hit[:, :, 0].sum(axis=0)
+                    fp, tp, npos = fp + hit[0], tp + hit[1], npos + counts.tot[te, 1].sum()
+                    ts_.append(float(t_d))
+                if ts_:
+                    out["groups"][g].update({"transfer_thresholds": dict(zip(dates, ts_)) if len(ts_) == len(dates)
+                                             else ts_, f"transfer_{metric}": float(counts.score(tp, fp, npos)),
+                                             "n_dates": len(dates)})
+            for d in (dates if counts is None else []):
                 tr = concat([p for p in gparts if p["meta"].get("date", "") != d])
                 te = concat([p for p in gparts if p["meta"].get("date", "") == d])
                 mt, me = tr["refs"]["primary"] >= 0, te["refs"]["primary"] >= 0
@@ -1171,7 +1335,7 @@ def evaluate_model(cfg, model):
         if sel:
             row.update({f"selective_{k}": v for k, v in sel.items() if not isinstance(v, dict)})
         for u, a in d["unc"].items():
-            row[f"mean_{u}"] = float(np.nanmean(a[m]))
+            row[f"mean_{u}"] = float(np.nanmean(a[m].astype(np.float64)))
         if levels:
             ml = d["refs"][LEVEL_KEY] >= 0
             row["consensus_level_covered"] = bool(d["level_covered"])
@@ -1191,7 +1355,9 @@ def evaluate_model(cfg, model):
                          "(check target.value_map / nodata_values against the reference rasters).")
     scene_df = pd.DataFrame(per_scene)
     scene_df.to_csv(eval_dir / "per_scene_metrics.csv", index=False)
-    allp = concat(parts)
+    allp = concat(parts, share=True)
+    n_all = allp["P"].shape[0]
+    LOG.info("Pooling %d scenes, %d pixels (peak memory so far %.1f GB)", len(parts), n_all, _peak_gb())
 
     summary = {"model": model, "threshold": thr, "splits": splits, "n_scenes": len(parts),
                "n_groups": len(boot_parts), "selective_rule": manifest.get("selective"),
@@ -1199,6 +1365,7 @@ def evaluate_model(cfg, model):
                "thresholds_by_group": manifest.get("thresholds_by_group") or None}
     summary["overall"], curves = evaluate_block(allp, "primary", C, thr, target_error)
     curves.to_csv(eval_dir / "risk_coverage.csv", index=False)
+    LOG.info("Overall metrics done (peak memory %.1f GB)", _peak_gb())
     summary["discrete_full_resolution"] = pooled_full(per_counts, C, tols)
     summary["excluded_clusters"] = exclusion_summary(excl_counts, C, manifest, ev)
     summary["areas"] = area_summary(scene_df, C)
@@ -1214,7 +1381,7 @@ def evaluate_model(cfg, model):
         covered, cov, reason = level_guard(parts, scenes_attached, levels, ev)
         o_lvl = None
         if reason is None:
-            sub = concat(covered)
+            sub = allp if len(covered) == len(parts) else concat(covered)
             o_lvl, _ = evaluate_block(sub, LEVEL_KEY, C, thr, target_error, full=True)
             if o_lvl is None:
                 reason = "fewer than 10 consensus-level pixels on the covered scenes"
@@ -1240,10 +1407,12 @@ def evaluate_model(cfg, model):
                 "conflicts": conflict_strata(sub, levels, C),
             }
             summary["consensus_level_detail"] = o_lvl
+            del prim, lv
             if len(covered) < len(parts):
                 LOG.warning("Consensus level assessed on %d of %d scenes (consensus references "
                             "not observed on the rest); compare with primary_covered_scenes.",
                             len(covered), len(parts))
+        sub = None
     extra = sorted(k for k in allp["refs"] if k not in ("primary", LEVEL_KEY, "_cons"))
     if extra:
         summary["by_reference"] = {}
@@ -1259,6 +1428,9 @@ def evaluate_model(cfg, model):
         summary["reference_disagreement"] = disagreement_test(
             {**allp, "refs": {k: v for k, v in allp["refs"].items() if k not in (LEVEL_KEY, "_cons")}})
 
+        del cons
+        LOG.info("Label-level and per-reference metrics done (peak memory %.1f GB)", _peak_gb())
+
     # breakdowns
     rel_rows = {}
     for c, r in summary["overall"]["reliability"].items():
@@ -1269,7 +1441,7 @@ def evaluate_model(cfg, model):
             continue
         summary[f"by_{col}"] = {}
         for v in vals:
-            sub = concat([p for p in parts if p["meta"][col] == v])
+            sub = concat([p for p in parts if p["meta"][col] == v], refs=("primary",))
             o, _ = evaluate_block(sub, "primary", C, thr, target_error, full=True)
             if o is None:
                 continue
@@ -1277,6 +1449,7 @@ def evaluate_model(cfg, model):
                 for c, r in o["reliability"].items():
                     rel_rows.setdefault(int(c.split("_")[1]), {})[f"{col}={v}"] = r["table_vs_reference"]
             summary[f"by_{col}"][v] = headline(o)
+        sub = None
     for c, groups in rel_rows.items():
         pd.concat([pd.DataFrame(t).assign(group=g) for g, t in groups.items()]).to_csv(
             eval_dir / f"reliability_class{c}.csv", index=False)
@@ -1295,6 +1468,8 @@ def evaluate_model(cfg, model):
             summary["scene_level"][u] = {"spearman_vs_error_rate": float(rho), "p_error": float(p),
                                          "spearman_vs_iou": float(rho2), "p_iou": float(p2)}
 
+    LOG.info("Breakdowns done (peak memory %.1f GB)", _peak_gb())
+
     # distribution-shift (epistemic) tests over all scenes in shift_splits
     tests = ev.get("shift_tests", DEFAULT_SHIFT_TESTS)
     if tests:
@@ -1306,7 +1481,8 @@ def evaluate_model(cfg, model):
                 continue
             sc = load_scene(s, prefix, layer_dir, C, cfg, with_refs=False)
             dd = subsample(sample_scene(sc, None, rng, C), n_px, rng)
-            samples.append(({k: s.get(k) for k in BREAKDOWNS}, dd["unc"]))
+            samples.append(({k: s.get(k) for k in BREAKDOWNS},
+                            {k: v.astype(np.float64) for k, v in dd["unc"].items()}))
         summary["shift_tests"] = shift_tests(samples, tests)
 
     # bootstrap over groups
@@ -1329,6 +1505,7 @@ def evaluate_model(cfg, model):
     elif B > 0:
         LOG.warning("Bootstrap CIs need >= 2 evaluation groups; skipped.")
 
+    LOG.info("Shift tests and bootstrap done (peak memory %.1f GB)", _peak_gb())
     td = threshold_diagnostics(parts, C, thr, manifest, cfg, ev)
     if td:
         summary["threshold_diagnostics"] = td

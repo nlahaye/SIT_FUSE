@@ -1,0 +1,168 @@
+# Evaluation-only fire events for the smoke / fire encoder sweep (python -m sit_fuse.train.encoder_sweep.eval_events).
+# Copy to /home/nlahaye/SIT_FUSE/src/sit_fuse/train/encoder_sweep/eval_events/ and run from the train directory:
+#   cd /home/nlahaye/SIT_FUSE/src/sit_fuse/train
+#   python -m sit_fuse.train.encoder_sweep.eval_events plan encoder_sweep/eval_events/eval_events.smoke_fire.yaml
+#   python -m sit_fuse.local_launcher run $SW/eval_events/plan/eval_events.plan.yaml --gpus 1,3,4,5,6,7
+# Stages: sensor pulls (days not on disk) -> reference pulls (overwrite: false) -> head exports with the production
+# encoders -> production matchup generators per event -> merge with the production matchups -> TEMPO fire references.
+# Every event record is holdout / encoder_test; the registry marks the events eval_only so no encoder trains on them.
+# Placeholders in strings: {out} (out_dir), {event}, {start}, {end}, {sensor}, {product}.
+
+registry: encoder_sweep/encoder_sweep.smoke_pilot.yaml
+out_dir: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events
+plan_file: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events/plan/eval_events.plan.yaml
+day_start_utc_hour: 6                      # observing day (same as the production splits)
+
+launcher:
+  cpus: 48
+  gpus: [1, 3, 4, 5, 6, 7]
+  state_dir: /data/nlahaye/output/Learnergy/ENC_SWEEP_SMOKE_PILOT/eval_events/launch
+head_cpus: 6
+matchup_cpus: 4
+ref_cpus: 4
+fire_ref_cpus: 8
+
+# Events: window days only (not train_window). bbox = [min_lon, min_lat, max_lon, max_lat], ~1 deg around the fire;
+# TEMPO pulls / head exports keep only granules whose footprint meets the bbox. Durkee ends 23 Jul so a gap day
+# separates it from the first Park training day (25 Jul) for the RT-DBN temporal neighbours.
+events:
+  durkee_2024: {start: 2024-07-17, end: 2024-07-23, bbox: [-118.5, 43.6, -116.5, 45.6]}   # Durkee Fire, OR
+  line_2024: {start: 2024-09-06, end: 2024-09-13, bbox: [-118.1, 33.2, -116.1, 35.2]}     # Line Fire, CA
+  gifford_2025: {start: 2025-08-02, end: 2025-08-10, bbox: [-121.1, 34.0, -119.1, 36.0]}  # Gifford Fire, CA
+
+# Production window days that also need the new TEMPO fire references (raw FDC codes; FEDS comes from the existing
+# production fire-front index). Full domain bbox.
+extra_ranges:
+  park_fire_2024: {start: 2024-07-25, end: 2024-07-31}
+  la_fires_2025: {start: 2025-01-07, end: 2025-01-13}
+  oregon_2026: {start: 2026-07-15, end: 2026-07-21}
+
+sensors:
+  goes:
+    archive_dir: /data/nlahaye/remoteSensing/GOES_TEMPO/new_data
+    every_minutes: 30                      # one scene per 30 min (same as the sweep)
+    head_shards: 3
+  tempo:
+    archive_dir: /data/nlahaye/remoteSensing/RAD_L1_V04
+    footprint_filter: true
+    head_shards: 3
+
+# Reference pulls: one job per reference x range (ranges: [events] default, [extra], or names). The template gets
+# time_range, the event bbox (unless keep_template_bbox) and overwrite: false; set: are dotted overrides.
+references:
+  fdcc_bin:                                # binary FDCC (GOES / TEMPO fire primary fdcc_fire) for the event days
+    module: sit_fuse.preprocessing.data_pull.pull_goes_abi_fdcc
+    template: encoder_sweep/eval_events/goes18_fdc_pull.eval.yaml   # CHECK: same grid as the existing goes_fdcc_fire rasters
+    keep_template_bbox: true
+    ranges: [events]
+    set:
+      mask.mode: binary
+      output.directory: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/goes_fdcc_fire
+      output.delete_netcdf: false          # kept: the raw-code pull below re-reads them without a download
+  fdc_raw:                                 # raw FDC Mask codes (TEMPO fire fdc_medium) for event and production days
+    module: sit_fuse.preprocessing.data_pull.pull_goes_abi_fdcc
+    template: encoder_sweep/eval_events/goes18_fdc_pull.eval.yaml
+    keep_template_bbox: true
+    ranges: [events, extra]
+    set:
+      mask.mode: raw
+      raster.resolution_degrees: 0.02
+      input.local_raw_dirs: [/home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/goes_fdcc_fire]
+      output.directory: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/goes_fdc_raw
+      output.delete_netcdf: true           # only NetCDFs this pull downloaded
+  adp:
+    module: sit_fuse.preprocessing.data_pull.pull_adp
+    template: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/adp_pull_example.new.yaml
+    keep_template_bbox: true
+    set:
+      output.outdir: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/tempo_adp_out
+  viirs_aerosol:
+    module: sit_fuse.preprocessing.data_pull.pull_viirs_aerosol_type
+    template: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/viirs_aerosol_type.example_new.yaml
+    keep_template_bbox: true
+    set:
+      output.outdir: /data/nlahaye/remoteSensing/data_pull/viirs_aerdb_out
+      output.keep_nc: false
+  hms:
+    module: sit_fuse.preprocessing.data_pull.pull_hms_smoke_fire
+    template: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/hms_pull.yaml   # CHECK: HMS pull config name
+    keep_template_bbox: true
+    set:
+      output.outdir: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/hms_out
+  fronts:                                  # FIRMS (local CSVs + Area API if FIRMS_MAP_KEY is set) and FEDS (API)
+    module: sit_fuse.preprocessing.data_pull.pull_firms_fire_fronts
+    template: /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/firms_fire_fronts.example.local.yaml
+    keep_template_bbox: false              # event bbox: keeps the FEDS query small
+    then:
+      - module: sit_fuse.preprocessing.data_pull.rasterize_fire_fronts
+    set:
+      output.outdir: "{out}/refs/fronts/{event}"
+      feds.enabled: true
+      firms.enabled: true
+      raster.outdir: "{out}/refs/fronts/{event}/rasters"
+      raster.products: [firms, feds]
+      raster.local_vectors: []
+      viirs_fire_mask.outdir: "{out}/refs/fronts/{event}/viirs_fire_mask"
+      viirs_fire_mask.time_ranges: [{start: "{start}T00:00:00Z", end: "{end}T23:59:59Z"}]
+      viirs_fire_mask.overwrite: false
+
+# Matchups: the production generator configs, run per event on <out_dir>/heads/<sensor>/ (time_range, input
+# directory / patterns, truth_dir, outputs and split blocks are replaced; set: are extra dotted overrides).
+# production: matchup file the event records are appended to (default: the UQ config's data.matchup_file).
+# Reference configs that do not exist are warned about and left out.
+matchups:
+  goes:
+    fire:
+      primary: {name: fdcc_fire, script: build_fdcc_matchups.py, config: goes18/g18_fdcc_matchup.yaml}
+      others:
+        - {name: firms_viirs, script: firms_fire_front_matchup_generator.py, config: goes18/g18_firms_viirs_matchup.yaml,
+           set: {fire_fronts.index_csv: "{out}/refs/fronts/{event}/rasters/fire_front_index.csv"}}
+        - {name: firms_modis_landsat, script: firms_fire_front_matchup_generator.py,
+           config: goes18/g18_firms_modis_landsat_matchup.yaml,
+           set: {fire_fronts.index_csv: "{out}/refs/fronts/{event}/rasters/fire_front_index.csv"}}
+        - {name: hms_fire, script: build_simple_classifier_matchups.py, config: goes18/g18_hms_fire_matchup.yaml}
+    smoke:
+      primary: {name: adp_smoke, script: adp_matchup_generator.py, config: goes18/g18_adp_matchup.yaml}
+      others:
+        - {name: viirs_aerosol_smoke, script: adp_matchup_generator.py, config: goes18/g18_viirs_smoke_matchup.yaml}
+        - {name: hms_smoke, script: build_simple_classifier_matchups.py, config: goes18/g18_hms_smoke_matchup.yaml}
+  tempo:
+    smoke:
+      primary: {name: adp_smoke, script: adp_matchup_generator.py, config: adp_matchup_new.yaml}
+      others:
+        - {name: viirs_aerosol_smoke, script: adp_matchup_generator.py, config: viirs_matchup_new.yaml,
+           set: {adp_smoke.directory: /data/nlahaye/remoteSensing/data_pull/viirs_aerdb_out/rasters/}}   # CHECK
+        - {name: hms_smoke, script: build_simple_classifier_matchups.py, config: hms_smoke_matchup.yaml}    # CHECK name
+    fire:
+      primary: {name: fdcc_fire, script: build_fdcc_matchups.py, config: fdcc_matchup.yaml}
+      others:
+        - {name: firms_viirs, script: firms_fire_front_matchup_generator.py, config: firms_fire_front_matchup.example.yaml,
+           set: {fire_fronts.index_csv: "{out}/refs/fronts/{event}/rasters/fire_front_index.csv"}}
+        - {name: hms_fire, script: build_simple_classifier_matchups.py, config: hms_fire_matchup.yaml}      # CHECK name
+      # TEMPO fire reference levels, built on every record's grid after the merge (production records included):
+      # fdc_medium becomes the primary (annotation_raster), the old primary moves to additional_references.<old>.
+      fire_reference:
+        old_primary_name: fdcc_fire        # CHECK: reference name of the current TEMPO fire primary in the UQ config
+        medium:
+          name: fdc_medium
+          dirs: [/home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/goes_fdc_raw/rasters]
+          glob: "fdcc_fire_mask_*.tif"
+          positive_codes: [[10, 14], [30, 34]]   # processed .. medium-probability fire (+ temporally filtered)
+          negative_codes: [100]                  # processed clear land; every other code is NoData
+          ambiguous_codes: [15, 35]              # low probability: a clear TEMPO pixel holding one -> NoData
+          max_dt_minutes: 10
+          dilate_pixels: 1                       # TEMPO pixels
+          dilate_into_nodata: false
+        loose:
+          name: feds_loose
+          index_csvs:
+            - "{out}/refs/fronts/durkee_2024/rasters/fire_front_index.csv"
+            - "{out}/refs/fronts/line_2024/rasters/fire_front_index.csv"
+            - "{out}/refs/fronts/gifford_2025/rasters/fire_front_index.csv"
+            - /home/nlahaye/SIT_FUSE/src/sit_fuse/preprocessing/data_pull/firms_fire_fronts_out/rasters_viirs/fire_front_index.csv
+          sources: [feds]
+          window_hours: 12                       # FEDS steps in [t - 12 h, t]
+          classes: {front: 1, interior: 2, negative: 0}
+          grid: {min_valid_fraction: 0.0}
+          dilate_pixels: 1
+          dilate_into_nodata: false
