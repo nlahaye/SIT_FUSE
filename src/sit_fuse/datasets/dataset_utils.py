@@ -40,6 +40,9 @@ def save_train_cache(out_dir, data, sampling=None):
     train_data.indices[:, 0] to the scene files (for scene_split report).
     """
     import json
+    if not hasattr(data, "targets_full"):
+        raise ValueError("no valid training samples in any scene (see the per-scene counts above); check the channels "
+                         "with: python -m sit_fuse.datasets.valid_qa -y <this config>")
     np.save(os.path.join(out_dir, "train_data.indices"), np.asarray(data.targets_full))
     np.save(os.path.join(out_dir, "train_data"), np.asarray(data.data_full))
     files = [f if isinstance(f, str) else list(f) for f in getattr(data, "filenames", [])]

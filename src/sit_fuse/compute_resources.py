@@ -393,6 +393,15 @@ def accelerator_uses_gpu(accelerator):
     return False
 
 
+def _cudnn_version_str():
+    """cuDNN version for messages; never raises (version() itself fails when cuDNN does not support the GPU)."""
+    try:
+        import torch
+        return str(torch.backends.cudnn.version())
+    except Exception as e:  # noqa: BLE001
+        return "unusable: %s" % str(e).splitlines()[0][:120]
+
+
 def check_cudnn(verbose=True):
     """
     Once per process: make sure cuDNN can run a convolution on this GPU, otherwise disable it
@@ -435,7 +444,7 @@ def check_cudnn(verbose=True):
         print("SIT-FUSE compute: cuDNN convolution failed on %s (torch %s, CUDA %s, cuDNN %s): %s\n"
               "SIT-FUSE compute: cuDNN disabled for this process; using native CUDA convolutions"
               % (torch.cuda.get_device_name(dev), torch.__version__, torch.version.cuda,
-                 torch.backends.cudnn.version(), str(err).splitlines()[0]), flush=True)
+                 _cudnn_version_str(), str(err).splitlines()[0]), flush=True)
     return False
 
 

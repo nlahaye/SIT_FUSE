@@ -158,6 +158,7 @@ autograd = "*"
 cxx-compiler = "*"
 [feature.naturenet.pypi-dependencies]
 ssm = { git = "https://github.com/nlahaye/ssm", branch = "master" }   # coupled / kinematic classes, ssm.swirl
+rdata = "*"                   # R .RData tables (naturenet.telemetry.steps, Bassing et al. 2024 Dryad file)
 [feature.naturenet.target.linux-64.dependencies]
 py-spy = "*"                  # stall diagnosis for long CMEMS pulls (py-spy dump --pid)
 [feature.naturenet.target.linux-aarch64.dependencies]
