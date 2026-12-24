@@ -82,6 +82,7 @@ boto3 = "*"
 requests = "*"
 pillow = ">=12.2"  
 optree = ">=0.20.0,<0.21"
+gh = ">=2.107.0,<3"
 
 [pypi-dependencies]
 tqdm-joblib = "*"
