@@ -34,7 +34,8 @@ def write_geotiff(dat, imgData, fname):
     if gcpcount > 0:
         gcp = dat.GetGCPs()
         gcpproj = dat.GetGCPProjection()
-    out_ds = gdal.GetDriverByName("GTiff").Create(fname, nx, ny, 1, gdal.GDT_Float32)
+    from sit_fuse.inference.gtiff_options import gtiff_options
+    out_ds = gdal.GetDriverByName("GTiff").Create(fname, nx, ny, 1, gdal.GDT_Float32, options=gtiff_options())
     print(fname)
     out_ds.SetGeoTransform(geoTransform)
     out_ds.SetProjection(wkt)

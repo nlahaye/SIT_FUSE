@@ -33,6 +33,7 @@ import warnings
 import numpy as np
 from osgeo import gdal, osr
 
+from sit_fuse.inference.gtiff_options import DEFAULT_GTIFF_COMPRESS, gtiff_options  # noqa: F401
 from sit_fuse.utils import get_read_func
 
 
@@ -217,11 +218,9 @@ def place_on_reference(arr, ref, subset_inds=None, fill=0.0):
     return out
 
 
-def write_geotiff(fname, arr, ref, subset_inds=None, compress=None, fill=0.0):
+def write_geotiff(fname, arr, ref, subset_inds=None, compress=DEFAULT_GTIFF_COMPRESS, fill=0.0):
     out = place_on_reference(arr, ref, subset_inds, fill)
-    opts = ["BIGTIFF=IF_SAFER"]
-    if compress:
-        opts += ["COMPRESS=%s" % compress, "TILED=YES"]
+    opts = gtiff_options(compress)
     out_ds = gdal.GetDriverByName("GTiff").Create(fname, out.shape[1], out.shape[0], 1, gdal.GDT_Float32, options=opts)
     if ref.get("metadata"):
         out_ds.SetMetadata(ref["metadata"])

@@ -222,7 +222,8 @@ def _output_options(yml_conf):
     out_conf = (yml_conf or {}).get("output") or {}
     return {"save_png": bool(out_conf.get("save_png", True)),
             "png_dpi": int(out_conf.get("png_dpi", 400)),
-            "gtiff_compress": out_conf.get("gtiff_compress", None)}
+            # lossless DEFLATE + predictor by default (disk); "NONE" restores uncompressed output
+            "gtiff_compress": out_conf.get("gtiff_compress", "DEFLATE")}
 
 
 def generate_output(dat, mdl, use_gpu, out_dir, output_fle, pin_mem = True, tiled = False, return_embed = False, batch_size = None,
@@ -307,7 +308,7 @@ def _assign_pixels(coord, labels, prob, line_ind, samp_ind, pixel_padding):
 
 
 def plot_clusters(coord, output_data, output_basename, output_prob = None, pixel_padding=1,
-        geo_ref = None, subset_inds = None, save_png = True, png_dpi = 400, gtiff_compress = None):
+        geo_ref = None, subset_inds = None, save_png = True, png_dpi = 400, gtiff_compress = "DEFLATE"):
         """
         Writes <basename>_<n>clusters.zarr / .png / .no_geo.tif (values = label / 1000) and, with
         probabilities, <basename>_proba.zarr / _proba.png / .no_geo.proba.tif.
@@ -377,7 +378,8 @@ def plot_clusters(coord, output_data, output_basename, output_prob = None, pixel
         prob_data = np.asarray(prob_data)
 
         clust_base = output_basename + "_" + str(n_clusters_local) + "clusters"
-        tif_opts = ["COMPRESS=%s" % gtiff_compress, "TILED=YES"] if gtiff_compress else []
+        from sit_fuse.inference.gtiff_options import gtiff_options
+        tif_opts = gtiff_options(gtiff_compress)
 
         da.to_zarr(da.from_array(data), clust_base + ".zarr", overwrite=True)
         if save_png:
