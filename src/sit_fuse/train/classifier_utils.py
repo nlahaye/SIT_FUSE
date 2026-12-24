@@ -2006,6 +2006,7 @@ def write_single_band_raster(path: Path, arr: np.ndarray, meta: Dict[str, Any], 
         "count": 1,
         "dtype": "float32",
         "nodata": nodata,
+        "compress": "deflate", "zlevel": 1, "predictor": 3, "tiled": True,
         "transform": Affine(*meta["transform"]),
     }
     if meta.get("crs") is not None:
