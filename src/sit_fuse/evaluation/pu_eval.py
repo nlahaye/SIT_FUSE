@@ -96,10 +96,18 @@ def evaluate_pu(p_pos, g_pos, p_unl, g_unl, prior=None, thresholds=(0.5,), area_
 
 def paired_pu_difference(pa_pos, pb_pos, g_pos, pa_unl, pb_unl, g_unl, metric="recall@area0.01", n_boot=500,
                          seed=0, **kw):
-    """Model A - model B for one PU metric, with a paired grouped bootstrap (same blocks for both)."""
-    ref = evaluate_pu(pa_pos, g_pos, pa_unl, g_unl, n_boot=0, **kw)[metric] - \
-        evaluate_pu(pb_pos, g_pos, pb_unl, g_unl, n_boot=0, **kw)[metric]
+    """Model A - model B for one PU metric, or a list of metrics (one result per metric, one shared bootstrap),
+    with a paired grouped bootstrap (same blocks for both)."""
+    metrics = [metric] if isinstance(metric, str) else list(metric)
+    pa_pos, pb_pos, pa_unl, pb_unl = (np.asarray(x, float) for x in (pa_pos, pb_pos, pa_unl, pb_unl))
     g_pos, g_unl = np.asarray(g_pos), np.asarray(g_unl)
+
+    def both(a, b):
+        ma = evaluate_pu(pa_pos[a], g_pos[a], pa_unl[b], g_unl[b], n_boot=0, **kw)
+        mb = evaluate_pu(pb_pos[a], g_pos[a], pb_unl[b], g_unl[b], n_boot=0, **kw)
+        return [ma.get(m, np.nan) - mb.get(m, np.nan) for m in metrics]
+
+    ref = both(np.arange(len(g_pos)), np.arange(len(g_unl)))
     ug = np.unique(np.concatenate([g_pos, g_unl]))
     rng = np.random.default_rng(seed)
     ip = {g: np.flatnonzero(g_pos == g) for g in ug}
@@ -111,9 +119,11 @@ def paired_pu_difference(pa_pos, pb_pos, g_pos, pa_unl, pb_unl, g_unl, metric="r
         b = np.concatenate([iu[g] for g in pick])
         if len(a) == 0 or len(b) == 0:
             continue
-        ma = evaluate_pu(np.asarray(pa_pos)[a], g_pos[a], np.asarray(pa_unl)[b], g_unl[b], n_boot=0, **kw)[metric]
-        mb = evaluate_pu(np.asarray(pb_pos)[a], g_pos[a], np.asarray(pb_unl)[b], g_unl[b], n_boot=0, **kw)[metric]
-        if np.isfinite(ma) and np.isfinite(mb):
-            d.append(ma - mb)
-    lo, hi = (np.percentile(d, 5), np.percentile(d, 95)) if len(d) >= 10 else (np.nan, np.nan)
-    return dict(metric=metric, diff=float(ref), lo=float(lo), hi=float(hi), n_boot=len(d))
+        d.append(both(a, b))
+    d = np.asarray(d, float).reshape(-1, len(metrics))
+    out = []
+    for j, m in enumerate(metrics):
+        v = d[np.isfinite(d[:, j]), j]
+        lo, hi = (np.percentile(v, 5), np.percentile(v, 95)) if len(v) >= 10 else (np.nan, np.nan)
+        out.append(dict(metric=m, diff=float(ref[j]), lo=float(lo), hi=float(hi), n_boot=len(v)))
+    return out[0] if isinstance(metric, str) else out
