@@ -1,5 +1,6 @@
 # SIT_FUSE changes, 2026-12-22: QC on map-projected lines, discrete-band imagers and night scenes
 
+- utils: inland-water masking of the OC readers restored (`water_polygons`, `water_buffer_m`). Commit 226b721 (2026-12-24) had removed it, so configs that set `water_polygons` ran without the mask. tests/test_water_polygon_mask.py covers it.
 - sit_fuse.qc.channel_qc
   - Invalid / fill / saturation fractions are computed over the sensed footprint (pixels where any channel is finite and not fill), not the whole raster. Ortho / terrain-projected lines (AVIRIS ort_img, AirMSPI L1B2) are mostly fill outside the swath. `footprint_relative: false` restores the old behaviour; the scene result reports `footprint_frac`.
   - Striping line offsets use the mean of valid neighbouring lines (normalised convolution), so swath edges do not register as striping.

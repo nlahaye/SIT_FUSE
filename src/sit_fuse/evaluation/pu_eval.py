@@ -7,7 +7,8 @@ points, hand-drawn plots) and every other pixel is unlabelled, not negative. Com
 negative_rule "none" gives recall only).
 
     recall_at_threshold      share of positives with p >= thr, plus the mapped area share at thr
-    recall_at_area           share of positives inside the top-q share of the unlabelled area (q = mapped budget)
+    recall_at_area           share of positives inside the top-q share of the unlabelled area (q = mapped budget; ties are
+                             split so the mapped area is q)
     auc_lu                   AUC of positives vs a random unlabelled sample; with class prior pi,
                              AUC_PN = (AUC_LU - pi / 2) / (1 - pi) (Menon et al. 2015) -> auc_pn_from_lu
     area_ratio               mapped area at thr / expected area pi * N (over / under mapping)
@@ -37,6 +38,16 @@ def auc_pn_from_lu(auc_lu, prior):
     return (auc_lu - 0.5 * prior) / (1.0 - prior) if np.isfinite(auc_lu) else np.nan
 
 
+def _recall_at_area(pp, pu, q, thr):
+    """Share of positives inside a mapped area of exactly q. Piecewise-constant maps have many pixels tied at the
+    threshold; only the share of the tie that fits the area budget counts (expected recall under random tie-breaking)."""
+    if not len(pp) or not np.isfinite(thr):
+        return np.nan
+    above, tied = float(np.mean(pu > thr)), float(np.mean(pu == thr))
+    frac = min(max((q - above) / tied, 0.0), 1.0) if tied > 0 else 0.0
+    return float(np.mean(pp > thr) + frac * np.mean(pp == thr))
+
+
 def _metrics(pp, pu, prior, thresholds, area_fractions):
     out = {}
     out["n_pos"], out["n_unl"] = int(len(pp)), int(len(pu))
@@ -51,8 +62,8 @@ def _metrics(pp, pu, prior, thresholds, area_fractions):
         if prior:
             out[f"area_ratio@{t:g}"] = mapped / prior if np.isfinite(mapped) else np.nan
     for q in area_fractions:
-        thr = np.quantile(pu, 1.0 - q) if len(pu) else np.nan
-        out[f"recall@area{q:g}"] = float(np.mean(pp >= thr)) if len(pp) and np.isfinite(thr) else np.nan
+        thr = np.quantile(pu, 1.0 - q, method="higher") if len(pu) else np.nan
+        out[f"recall@area{q:g}"] = _recall_at_area(pp, pu, q, thr)
     return out
 
 
