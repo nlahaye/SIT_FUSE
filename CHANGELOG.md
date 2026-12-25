@@ -1,6 +1,5 @@
 # SIT_FUSE changes, 2026-12-22: QC on map-projected lines, discrete-band imagers and night scenes
 
-- utils: inland-water masking of the OC readers restored (`water_polygons`, `water_buffer_m`). Commit 226b721 (2026-12-24) had removed it, so configs that set `water_polygons` ran without the mask. tests/test_water_polygon_mask.py covers it.
 - sit_fuse.qc.channel_qc
   - Invalid / fill / saturation fractions are computed over the sensed footprint (pixels where any channel is finite and not fill), not the whole raster. Ortho / terrain-projected lines (AVIRIS ort_img, AirMSPI L1B2) are mostly fill outside the swath. `footprint_relative: false` restores the old behaviour; the scene result reports `footprint_frac`.
   - Striping line offsets use the mean of valid neighbouring lines (normalised convolution), so swath edges do not register as striping.
@@ -20,3 +19,5 @@
 - generate_output / geo_output.write_geotiff / conv_and_cluster: GeoTIFFs are now compressed by default (DEFLATE + predictor + 512 px tiles). `output.gtiff_compress: NONE` restores uncompressed output. Before, compression was off unless set, and conv_and_cluster never compressed.
 - postprocessing/recompress_gtiffs.py: recompresses existing uncompressed GeoTIFFs in place, losslessly. It writes a temporary file, checks every band block by block (NaN-aware) along with georeferencing and nodata, then replaces the original atomically. A failed check keeps the original. Already-compressed files, files younger than `--min-age-min` (30) and `--exclude` globs are skipped. It runs as a dry run unless `--apply`, writes a CSV log, splits work with `--shard/--n-shards`, and `--write-plan` writes a local-launcher plan.
 - tests: removable / non-removable striping, absorption-window demotion, excluded channels, `destripe_lines`, recompress (lossless, resumable, recent-file skip, plan), `gtiff_options`, reader destriping matching QC (skipped without zarr / pyhdf).
+- matchups/footprint.py: `parse_times()` reads scene and reference times in mixed ISO forms (with or without fractional seconds, `T` or space, offset or `Z`). Unparseable times become NaT, are counted in a warning and skipped. Before, `build_matchup_table` inferred one format from the first value and failed on `2019-08-06 21:45:42.000+00:00` when other references in the WP3 index had no fractional seconds.
+- tests/test_matchup_mixed_times.py.

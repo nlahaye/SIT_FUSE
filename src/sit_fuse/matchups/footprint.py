@@ -29,6 +29,7 @@ Point references are buffered by product GSD/2 + geolocation residual (from the 
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -37,6 +38,18 @@ import pandas as pd
 POS, NEG, UNKNOWN, INVALID = 1, 0, 2, 255
 NEGATIVE_RULES = ("explicit", "inside_coverage", "none")
 TIME_RULES = ("symmetric", "ref_after", "ref_before")
+LOG = logging.getLogger(__name__)
+
+
+def parse_times(v, what="time"):
+    """Strings / timestamps in mixed ISO forms (with or without fractional seconds, 'T' or space, offset or 'Z')
+    -> UTC timestamps. Unparseable values become NaT and are counted in a warning."""
+    t = pd.to_datetime(v, utc=True, errors="coerce", format="mixed")
+    bad = t.isna() & pd.Series(v, index=t.index if hasattr(t, "index") else None).astype(str).str.strip()\
+        .replace({"NaT": "", "None": "", "nan": ""}).ne("").values
+    if bad.any():
+        LOG.warning("%d %s values could not be parsed and are skipped", int(bad.sum()), what)
+    return t
 
 
 @dataclass
@@ -169,9 +182,11 @@ def build_matchup_table(scenes: pd.DataFrame, references: pd.DataFrame, specs: d
     """
     rows = []
     sc = scenes.copy()
-    sc["time"] = pd.to_datetime(sc["time"], utc=True)
+    sc["time"] = parse_times(sc["time"], "scene time")
+    sc = sc[sc.time.notna()]
     rf = references.copy()
-    rf["time"] = pd.to_datetime(rf["time"], utc=True)
+    rf["time"] = parse_times(rf["time"], "reference time")
+    rf = rf[rf.time.notna()]
     has_bb = all(c in sc and c in rf for c in ("west", "south", "east", "north"))
     qc = ledger.scenes().set_index("scene_id") if ledger is not None and len(ledger.rows) else None
     for name, g in rf.groupby("ref_name"):

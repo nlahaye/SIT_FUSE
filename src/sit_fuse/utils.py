@@ -760,48 +760,8 @@ def _land_polygon_mask(source, lat, lon):
     return hit
 
 
-_WATER_MASK_CACHE = {}
-
-
-def _water_polygon_mask(paths, buffer_m, lat, lon):
-    """True OUTSIDE the water polygons (pixels to drop): keeps only inland water bodies.
-
-    paths     vector file(s) readable by geopandas (GeoJSON from eo_data_pull.pull_water_mask)
-    buffer_m  applied in a local UTM CRS; negative shrinks the polygons (drops shoreline / mixed
-              pixels, e.g. about -0.75 x the cell size), 0 keeps the mapped shoreline
-    Cached per grid and polygon set."""
-    lat = np.asarray(lat)
-    lon = np.asarray(lon)
-    paths = [paths] if isinstance(paths, (str, os.PathLike)) else list(paths)
-    key = (tuple(str(p) for p in paths), float(buffer_m or 0), lat.shape, float(lat.flat[0]),
-           float(lat.flat[-1]), float(lon.flat[0]), float(lon.flat[-1]))
-    hit = _WATER_MASK_CACHE.get(key)
-    if hit is None:
-        g = pd.concat([gpd.read_file(p) for p in paths], ignore_index=True)
-        g = gpd.GeoDataFrame(g, geometry="geometry", crs=g.crs or "EPSG:4326").to_crs("EPSG:4326")
-        if buffer_m:
-            utm = g.estimate_utm_crs()
-            g = g.to_crs(utm)
-            g["geometry"] = g.buffer(float(buffer_m))
-            g = g[~g.is_empty].to_crs("EPSG:4326")
-        if g.empty:
-            hit = np.ones(lat.shape, dtype=np.bool_)
-        else:
-            geom = shapely.unary_union(list(g.geometry))
-            inside = np.isfinite(np.asarray(regionmask.Regions([geom]).mask(lon, lat)))
-            hit = np.logical_not(inside)
-        if len(_WATER_MASK_CACHE) > 16:
-            _WATER_MASK_CACHE.clear()
-        _WATER_MASK_CACHE[key] = hit
-    return hit
-
-
 def _oc_ocean_mask(lat, lon, kwargs):
     """mask_oceans handling shared by the OC readers.
-
-    water_polygons (optional): vector file(s) of inland water bodies (eo_data_pull.pull_water_mask).
-      When set, only pixels inside the polygons (shrunk by water_buffer_m when negative) are kept:
-      land, coast and ocean are all dropped, and mask_oceans / ocean_mask_source are ignored.
 
     ocean_mask_source (optional, default ocean_basins_50 = previous behaviour):
       ocean_basins_50          pixel kept only inside Natural Earth 1:50m ocean basins
@@ -811,8 +771,6 @@ def _oc_ocean_mask(lat, lon, kwargs):
     """
     tmp1 = None
     tmp2 = None
-    if kwargs.get("water_polygons"):
-        return _water_polygon_mask(kwargs["water_polygons"], kwargs.get("water_buffer_m", 0.0), lat, lon)
     if "mask_oceans" in kwargs:
         source = kwargs.get("ocean_mask_source", "ocean_basins_50") or "none"
         if source == "ocean_basins_50":
@@ -868,7 +826,7 @@ def read_pace_oc(filename, **kwargs):
 
         # Work out the final window before reading, so only that window is loaded.
         # range slicing follows the same rules as numpy slicing (negatives, clipping).
-        r0, r1, c0, c1, lat, lon = _oc_window(filename, kwrg, kwargs, "mask_oceans" in kwargs or bool(kwargs.get("water_polygons")))
+        r0, r1, c0, c1, lat, lon = _oc_window(filename, kwrg, kwargs, "mask_oceans" in kwargs)
         rows = range(n_rows)[r0:r1]
         cols = range(n_cols)[c0:c1]
         if lat is not None:
@@ -906,7 +864,7 @@ def _oc_read_bands(filename, vrs, flenames, kwrg, kwargs):
     lat/lon cover the box (or the full grid when mask_oceans is requested without a box).
     """
     line_sl, samp_sl = _oc_line_slices(kwargs)
-    r0, r1, c0, c1, lat, lon = _oc_window(filename, kwrg, kwargs, "mask_oceans" in kwargs or bool(kwargs.get("water_polygons")))
+    r0, r1, c0, c1, lat, lon = _oc_window(filename, kwrg, kwargs, "mask_oceans" in kwargs)
 
     dat = None
     for i in range(len(vrs)):
