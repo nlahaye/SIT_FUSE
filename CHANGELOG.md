@@ -77,3 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 
 -
 -
+
+## Teacher diversity diagnostic
+- New `sit_fuse/weak/diversity.py` (pairwise kappa, mixed-call share, error correlation against an independent anchor, effective number of teachers).
+- `run_weak_assign --stage diversity` (also in `all`); per-reference `alignment` honoured in shift search.

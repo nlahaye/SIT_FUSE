@@ -12,6 +12,7 @@ per-scene probability products and tri-state training labels, with the E0-E5 exp
     python -m sit_fuse.weak.run_weak_assign weak.yaml --stage synthetic
     python -m sit_fuse.weak.run_weak_assign weak.yaml --stage evaluate --variant E3
     python -m sit_fuse.weak.run_weak_assign weak.yaml --stage summary
+    python -m sit_fuse.weak.run_weak_assign weak.yaml --stage diversity      # teacher agreement / error correlation
     python -m sit_fuse.weak.run_weak_assign weak.yaml --list-variants
 
 Config keys (see weak_assign.example.yaml):
@@ -23,7 +24,7 @@ Config keys (see weak_assign.example.yaml):
   splits: {test_days, calibration_days, default}, fit_splits ([train, calibration]), eval_splits ([test])
   references: {name: {glob, role: teacher | independent | baseline, value_map | tristate, nodata, error_model,
                max_dt_minutes, match: time | stem, exclude_regex (default: FDCC sidecars), fraction_band | fraction_sidecar, fraction_scale, covariates: {name: {band, scale,
-               offset}}, psf_sigma, min_cover, derived_from}}
+               offset}}, psf_sigma, min_cover, derived_from, weight, alignment (overrides the variant's)}}
   variants: {name: {kind: resampled | majority | product | weak | self_train | patch, ...}}
       resampled  teacher nearest-resampled to the fine grid (E0)
       majority   positive fraction of the nearest-resampled teacher per cluster (E0, = current method on coarse
@@ -407,7 +408,8 @@ class ClusterIndex:
 
 
 def _shifts(vspec, grid, spec):
-    al = vspec.get("alignment") or {}
+    # a reference's own alignment (e.g. a fine teacher on the same aircraft: +-100 m) replaces the variant's
+    al = (spec.get("alignment") if "alignment" in spec else vspec.get("alignment")) or {}
     if not al:
         return [(0.0, 0.0)], None
     g = [float(x) for x in al.get("grid_m", [0.0])]
@@ -1177,11 +1179,68 @@ def stage_summary(cfg):
 
 
 # ----------------------------------------------------------------------------------------------------- main
+# ----------------------------------------------------------------------------------------------------- diversity
+def stage_diversity(cfg, force=False):
+    """Per-cluster positive fraction of each teacher (fit splits) and of the pooled independent references (every
+    split; diagnostic anchor only) -> diversity.json, diversity_pairs.csv (sit_fuse.weak.diversity)."""
+    from sit_fuse.weak.diversity import teacher_diversity
+    done = _out(cfg, "diversity.json")
+    if os.path.exists(done) and not force:
+        return json.load(open(done))
+    sc, pr = _tables(cfg)
+    refs = cfg.get("references") or {}
+    teach = [k for k, v in refs.items() if v.get("role", "teacher") == "teacher"]
+    indep = [k for k in (cfg.get("evaluation") or {}).get("independent") or [] if k in refs]
+    if sc.empty or pr.empty or len(teach) < 1:
+        out = dict(status="no_scenes" if sc.empty else "no_matchups")
+        LOG.warning("diversity: %s", out["status"])
+        return out
+    fit_splits = list(cfg.get("fit_splits") or ["train", "calibration"])
+    a = cfg.get("assignment") or {}
+    out = dict(status="ok", teachers=teach, anchor=indep, models={})
+    for model in (cfg.get("cluster_maps") or {}) or sorted(set(sc.model)):
+        ci = _cluster_index(cfg, model, sc)
+        if not ci.K:
+            continue
+        npos = {k: np.zeros(ci.K) for k in teach + ["__anchor__"]}
+        nall = {k: np.zeros(ci.K) for k in teach + ["__anchor__"]}
+        p = pr[(pr.model == model) & pr.primary & (pr.ref.isin(indep) | pr.ref.isin(teach) & pr.split.isin(fit_splits))]
+        cache = {}
+        for _, r in p.iterrows():
+            if r.path not in cache:
+                try:
+                    c, g, _ = read_clusters(cfg, r.path)
+                except Exception as e:  # noqa: BLE001
+                    LOG.warning("skip %s: %s", r.path, e)
+                    continue
+                cache.clear()
+                cache[r.path] = (ci.map(c), g)
+            kidx, g = cache[r.path]
+            try:
+                lab = _majority_counts(r, refs[r.ref], kidx, g, ci.K)
+            except Exception as e:  # noqa: BLE001
+                LOG.warning("diversity: %s x %s failed: %s", r.scene, r.ref, e)
+                continue
+            key = r.ref if r.ref in teach else "__anchor__"
+            m = (kidx >= 0) & np.isin(lab, (POS, NEG))
+            npos[key] += np.bincount(kidx[m], weights=(lab[m] == POS).astype(float), minlength=ci.K)
+            nall[key] += np.bincount(kidx[m], minlength=ci.K)
+        fr = {k: (np.where(nall[k] > 0, npos[k] / np.maximum(nall[k], 1), np.nan), nall[k]) for k in npos}
+        anchor = fr.pop("__anchor__")
+        pairs, summ = teacher_diversity(fr, anchor if np.isfinite(anchor[0]).any() else None,
+                                        pos=float(a.get("pos", 0.5)), neg=float(a.get("neg", 0.1)),
+                                        min_pixels=int((cfg.get("diversity") or {}).get("min_pixels", 20)))
+        _wcsv(_out(cfg, f"diversity_pairs_{model}.csv"), pairs)
+        out["models"][model] = summ
+    _wjson(done, out)
+    return out
+
+
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
-    ap.add_argument("--stage", choices=["index", "fit", "apply", "synthetic", "evaluate", "summary", "all"])
+    ap.add_argument("--stage", choices=["index", "fit", "apply", "synthetic", "evaluate", "summary", "diversity", "all"])
     ap.add_argument("--variant")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--nshards", type=int, default=1)
@@ -1204,6 +1263,8 @@ def main(argv=None):
         print(json.dumps(stage_evaluate(cfg, a.variant, a.force), default=str)[:3000])
     elif a.stage == "summary":
         print(json.dumps(stage_summary(cfg), default=str)[:3000])
+    elif a.stage == "diversity":
+        print(json.dumps(stage_diversity(cfg, a.force), default=str)[:3000])
     elif a.stage == "all":
         stage_index(cfg, a.force)
         stage_synthetic(cfg, a.force)
@@ -1213,6 +1274,7 @@ def main(argv=None):
             stage_apply(cfg, k, force=a.force)
         for k in order:
             stage_evaluate(cfg, k, a.force)
+        stage_diversity(cfg, a.force)
         print(json.dumps(stage_summary(cfg), default=str)[:3000])
     else:
         ap.error("--stage or --list-variants required")
