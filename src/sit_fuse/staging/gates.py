@@ -63,7 +63,7 @@ def _sub(obj, vars_):
 def _csv(path):
     if not os.path.exists(path):
         raise FileNotFoundError(path)
-    return pd.read_csv(path, keep_default_na=True)
+    return pd.read_csv(path, keep_default_na=True, low_memory=False)
 
 
 def _flatten(d, prefix=""):

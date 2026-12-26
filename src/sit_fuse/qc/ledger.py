@@ -33,6 +33,16 @@ class QCLedger:
     def __init__(self, rows=None, restricted_trainable=False):
         self.rows = list(rows or [])
         self.restricted_trainable = restricted_trainable
+        self._scn = None          # (rows id, n rows, per-scene frame, scene_id -> row dict): see _scene_cache
+
+    def _scene_cache(self):
+        """Per-scene summary, rebuilt only when the rows change (allowed() is called once per scene, and rebuilding
+        the groupby every call was quadratic in the ledger size)."""
+        key = (id(self.rows), len(self.rows))
+        if self._scn is None or self._scn[:2] != key:
+            df = self._build_scenes()
+            self._scn = key + (df, {str(r["scene_id"]): r for r in df.to_dict("records")})
+        return self._scn[2], self._scn[3]
 
     @classmethod
     def load_or_new(cls, path, **kw):
@@ -45,6 +55,7 @@ class QCLedger:
             platform="", metrics=None):
         # replace a previous row for the same (scene, check) so reruns are idempotent
         self.rows = [r for r in self.rows if not (str(r["scene_id"]) == str(scene_id) and r["check"] == check)]
+        self._scn = None
         self.rows.append(dict(scene_id=str(scene_id), instrument=instrument, platform=platform, check=check,
                               status=status, reasons=reasons or "",
                               drop_channels=",".join(map(str, drop_channels or [])),
@@ -56,6 +67,9 @@ class QCLedger:
         return pd.DataFrame(self.rows, columns=COLS)
 
     def scenes(self):
+        return self._scene_cache()[0].copy()
+
+    def _build_scenes(self):
         df = self.frame()
         if df.empty:
             return pd.DataFrame(columns=["scene_id", "instrument", "status", "reasons", "drop_channels",
@@ -72,20 +86,19 @@ class QCLedger:
         return pd.DataFrame(out)
 
     def allowed(self, scene_id, use="eval", scale_m=None):
-        s = self.scenes()
-        row = s[s.scene_id == str(scene_id)]
-        if row.empty:
+        r = self._scene_cache()[1].get(str(scene_id))
+        if r is None:
             return False
-        r = row.iloc[0]
-        if r.status == REJECTED:
+        if r["status"] == REJECTED:
             return False
-        if r.status == ACCEPTED:
+        if r["status"] == ACCEPTED:
             return True
         if use == "train" and not self.restricted_trainable:
             return False
-        if scale_m is not None and r.usable_scale_m is not None and pd.notna(r.usable_scale_m):
-            return float(scale_m) >= float(r.usable_scale_m)
-        return r.status == RESTRICTED
+        u = r.get("usable_scale_m")
+        if scale_m is not None and u is not None and pd.notna(u):
+            return float(scale_m) >= float(u)
+        return r["status"] == RESTRICTED
 
     def summary(self):
         s = self.scenes()
