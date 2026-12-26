@@ -180,50 +180,80 @@ def build_matchup_table(scenes: pd.DataFrame, references: pd.DataFrame, specs: d
     -> one row per time- and bbox-compatible (scene, reference item) with dt, overlap fraction, QC status, and
        whether the reference is independent of the scene's instrument.
     """
-    rows = []
     sc = scenes.copy()
     sc["time"] = parse_times(sc["time"], "scene time")
-    sc = sc[sc.time.notna()]
+    sc = sc[sc.time.notna()].reset_index(drop=True)
     rf = references.copy()
     rf["time"] = parse_times(rf["time"], "reference time")
     rf = rf[rf.time.notna()]
-    has_bb = all(c in sc and c in rf for c in ("west", "south", "east", "north"))
+    bbc = ("west", "south", "east", "north")
+    has_bb = all(c in sc and c in rf for c in bbc)
     qc = ledger.scenes().set_index("scene_id") if ledger is not None and len(ledger.rows) else None
-    for name, g in rf.groupby("ref_name"):
+    # per-scene QC fields, computed once per scene (not once per matched reference item)
+    qrow = {}
+    if qc is not None:
+        for sid in sc.scene_id.unique():
+            if sid in qc.index:
+                d = dict(qc_status=qc.loc[sid, "status"], usable_scale_m=qc.loc[sid, "usable_scale_m"])
+                if footprint_m is not None:
+                    d["qc_allowed"] = ledger.allowed(sid, "eval", footprint_m)
+                qrow[sid] = d
+    s_t = sc.time.values.astype("datetime64[ns]").astype(np.int64)
+    if has_bb:
+        S = sc[list(bbc)].to_numpy(float)
+    parts = []
+    for name, g in rf.groupby("ref_name", sort=True):
         if name not in specs:
             continue
         spec = specs[name] if isinstance(specs[name], ReferenceSpec) else ReferenceSpec.from_dict(name, specs[name])
-        for _, s in sc.iterrows():
-            dt = (g.time - s.time).dt.total_seconds() / 60.0
-            m = dt.abs() <= spec.max_dt_minutes
-            if spec.time_rule == "ref_after":
-                m &= dt >= 0
-            elif spec.time_rule == "ref_before":
-                m &= dt <= 0
-            for j in np.flatnonzero(m.values):
-                r = g.iloc[j]
-                ov = 1.0
-                if has_bb:
-                    w, e = max(s.west, r.west), min(s.east, r.east)
-                    so, n = max(s.south, r.south), min(s.north, r.north)
-                    area = max(0.0, e - w) * max(0.0, n - so)
-                    sa = max(1e-12, (s.east - s.west) * (s.north - s.south))
-                    ov = area / sa
-                    if ov <= 0:
-                        continue
-                row = dict(scene_id=s.scene_id, instrument=s.instrument, scene_time=s.time, ref_name=name,
-                           ref_id=r.get("ref_id", ""), ref_time=r.time, dt_minutes=float(dt.iloc[j]),
-                           overlap_frac=ov, negative_rule=spec.negative_rule, perspective=spec.perspective,
-                           independent=s.instrument not in (spec.derived_from or []),
-                           ref_path=r.get("path", ""))
-                if qc is not None and s.scene_id in qc.index:
-                    row["qc_status"] = qc.loc[s.scene_id, "status"]
-                    row["usable_scale_m"] = qc.loc[s.scene_id, "usable_scale_m"]
-                    if footprint_m is not None:
-                        row["qc_allowed"] = ledger.allowed(s.scene_id, "eval", footprint_m)
-                rows.append(row)
-    out = pd.DataFrame(rows)
+        g = g.sort_values("time", kind="stable")
+        g_t = g.time.values.astype("datetime64[ns]").astype(np.int64)
+        win = int(round(float(spec.max_dt_minutes) * 60e9))
+        lo_off = 0 if spec.time_rule == "ref_after" else win
+        hi_off = 0 if spec.time_rule == "ref_before" else win
+        i0 = np.searchsorted(g_t, s_t - lo_off, side="left")
+        i1 = np.searchsorted(g_t, s_t + hi_off, side="right")
+        n = np.maximum(i1 - i0, 0)
+        if n.sum() == 0:
+            continue
+        si = np.repeat(np.arange(len(sc)), n)                       # scene index per candidate pair
+        rj = np.concatenate([np.arange(a, b) for a, b in zip(i0, i1) if b > a])   # reference index (sorted g)
+        dt = (g_t[rj] - s_t[si]) / 60e9
+        keep = np.abs(dt) <= float(spec.max_dt_minutes)
+        if spec.time_rule == "ref_after":
+            keep &= dt >= 0
+        elif spec.time_rule == "ref_before":
+            keep &= dt <= 0
+        ov = np.ones(len(si))
+        if has_bb:
+            R = g[list(bbc)].to_numpy(float)[rj]
+            Ss = S[si]
+            R = np.where(np.isnan(R), Ss, R)                       # unknown reference bbox -> scene bbox
+            w, e = np.maximum(Ss[:, 0], R[:, 0]), np.minimum(Ss[:, 2], R[:, 2])
+            so, no = np.maximum(Ss[:, 1], R[:, 1]), np.minimum(Ss[:, 3], R[:, 3])
+            area = np.clip(e - w, 0, None) * np.clip(no - so, 0, None)
+            sa = np.maximum(1e-12, (Ss[:, 2] - Ss[:, 0]) * (Ss[:, 3] - Ss[:, 1]))
+            ov = area / sa
+            keep &= ov > 0
+        si, rj, dt, ov = si[keep], rj[keep], dt[keep], ov[keep]
+        if not len(si):
+            continue
+        part = pd.DataFrame(dict(
+            scene_id=sc.scene_id.values[si], instrument=sc.instrument.values[si], scene_time=sc.time.values[si],
+            ref_name=name, ref_id=(g["ref_id"].values[rj] if "ref_id" in g else ""),
+            ref_time=g.time.values[rj], dt_minutes=dt.astype(float), overlap_frac=ov.astype(float),
+            negative_rule=spec.negative_rule, perspective=spec.perspective,
+            independent=~pd.Series(sc.instrument.values[si]).isin(spec.derived_from or []).values,
+            ref_path=(g["path"].values[rj] if "path" in g else "")))
+        parts.append(part)
+    out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     if len(out):
+        out["scene_time"] = pd.to_datetime(out.scene_time, utc=True)
+        out["ref_time"] = pd.to_datetime(out.ref_time, utc=True)
+        if qrow:
+            q = pd.DataFrame.from_dict(qrow, orient="index")
+            for c in q.columns:
+                out[c] = out.scene_id.map(q[c])
         # nearest reference item per (scene, reference) is the primary match; others kept for timing experiments
         out["abs_dt"] = out.dt_minutes.abs()
         out["rank_dt"] = out.groupby(["scene_id", "ref_name"]).abs_dt.rank(method="first").astype(int)
