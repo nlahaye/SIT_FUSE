@@ -272,14 +272,24 @@ def variants(cfg):
 
 
 # ----------------------------------------------------------------------------------------------------- index
+def _read_csv(p):
+    """CSV -> DataFrame; an empty file (no scenes / pairs were found) -> empty table."""
+    try:
+        return pd.read_csv(p, keep_default_na=False)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+
+
 def stage_index(cfg, force=False):
     sp, pp = _out(cfg, "scenes.csv"), _out(cfg, "pairs.csv")
-    if not force and os.path.exists(sp) and os.path.exists(pp):
+    src = cfg.get("scenes_csv")
+    fresh = not (src and os.path.exists(src) and os.path.exists(sp) and os.path.getmtime(src) > os.path.getmtime(sp))
+    if not force and fresh and os.path.exists(sp) and os.path.exists(pp) and not _read_csv(sp).empty:
         LOG.info("index exists (%s); --force to rebuild", pp)
         return
     import rasterio
     if cfg.get("scenes_csv") and os.path.exists(cfg["scenes_csv"]):
-        sc = pd.read_csv(cfg["scenes_csv"], keep_default_na=False)
+        sc = _read_csv(cfg["scenes_csv"])
     else:
         rows = []
         for model, g in (cfg.get("cluster_maps") or {}).items():
@@ -368,9 +378,8 @@ def _split(t, cfg):
 
 
 def _tables(cfg):
-    sc = pd.read_csv(_out(cfg, "scenes.csv"), keep_default_na=False)
-    pp = _out(cfg, "pairs.csv")
-    pr = pd.read_csv(pp, keep_default_na=False) if os.path.getsize(pp) > 1 else pd.DataFrame()
+    sc = _read_csv(_out(cfg, "scenes.csv"))
+    pr = _read_csv(_out(cfg, "pairs.csv"))
     if len(pr):
         pr["primary"] = pr.primary.astype(str).str.lower() == "true"
     return sc, pr
@@ -533,6 +542,9 @@ def stage_fit(cfg, vname, force=False):
     if kind == "patch":
         return stage_fit_patch(cfg, vname, v, force)
     sc, pr = _tables(cfg)
+    if sc.empty:                       # nothing is stored, so the stage runs again once cluster maps exist
+        LOG.warning("%s: no cluster scenes; not fitted", vname)
+        return dict(variant=vname, kind=kind, status="no_scenes")
     refs_all = cfg.get("references") or {}
     teachers = [t for t in v.get("teachers") or [] if t in refs_all]
     missing = sorted(set(v.get("teachers") or []) - set(teachers))
@@ -716,6 +728,9 @@ def stage_fit_patch(cfg, vname, v, force=False):
     from sit_fuse.weak.footprint_ops import footprint_index
     from sit_fuse.weak.lsr import interval_targets, normalise, train_ensemble
     sc, pr = _tables(cfg)
+    if sc.empty:
+        LOG.warning("%s: no cluster scenes; not fitted", vname)
+        return dict(variant=vname, kind="patch", status="no_scenes")
     refs_all = cfg.get("references") or {}
     teachers = [t for t in v.get("teachers") or [] if t in refs_all]
     fit_splits = list(v.get("fit_splits") or cfg.get("fit_splits") or ["train", "calibration"])
@@ -966,6 +981,9 @@ def stage_evaluate(cfg, vname, force=False):
     v = vs[vname]
     ev = cfg.get("evaluation") or {}
     sc, pr = _tables(cfg)
+    if sc.empty:
+        LOG.warning("%s: no cluster scenes; not evaluated", vname)
+        return dict(variant=vname, status="no_scenes")
     refs_all = cfg.get("references") or {}
     indep = [k for k in ev.get("independent") or _refs(cfg, "independent") if k in refs_all]
     teachers = [t for t in (v.get("teachers") or []) if t in refs_all] or \
