@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - 2026-12-17
 
 ### Added
+- `sit_fuse.inference.export_point_features`: encoder output, scaled input and soft cluster membership (principal
+  components) at listed pixels, without writing full scenes; stops when the clusters differ from the label rasters.
+  `child_labels: true` adds the label of the trained child heads.
 - `sit_fuse.weak.run_weak_assign`: an empty scene list no longer fails `index` / `fit` / `evaluate`; the stages warn and
   report `no_scenes`, and the index is rebuilt when it was empty or `scenes_csv` is newer.
 - `sit_fuse.evaluation.point_obs`: point observations (ground networks, in-situ monitors) against probability
