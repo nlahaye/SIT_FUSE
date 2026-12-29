@@ -230,6 +230,9 @@ def generate_output(dat, mdl, use_gpu, out_dir, output_fle, pin_mem = True, tile
         geo_ref = None, subset_inds = None, output_opts = None):
 
     output_full, embed_full, output_prob = run_inference(dat, mdl, use_gpu, out_dir, output_fle, pin_mem, tiled, return_embed, batch_size)
+    if output_full is None:
+        print("WARNING: no output for", os.path.join(out_dir, output_fle), "(no valid samples); nothing written")
+        return None
 
     print("SAVING", os.path.join(out_dir, output_fle), dat.targets_full.shape, output_full.shape)
     return plot_clusters(dat.targets_full, output_full.numpy(), os.path.join(out_dir, output_fle), output_prob, pixel_padding=1,
@@ -692,8 +695,10 @@ def _predict_files(yml_conf, model, fnames, train = False):
             output_fle = os.path.basename(fname[0])
         else:
             output_fle = os.path.basename(fname)
-        if data is None or data.data_full is None:
-            print("SKIPPING", fname, " No valid samples")
+        if data is None or data.data_full is None or len(data.data_full) == 0:
+            # warn and continue: one scene with no valid pixels (e.g. a channel all fill over open ocean) must not
+            # stop the remaining scenes; it simply gets no cluster map
+            print("WARNING: SKIPPING", fname, "- no valid samples (check with python -m sit_fuse.datasets.valid_qa)")
             continue
         geo_ref, subset_inds = None, None
         if geo:
