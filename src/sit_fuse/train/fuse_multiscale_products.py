@@ -48,7 +48,15 @@ those fitted weights, recalibration and thresholds on new source products (e.g. 
 output.splits: [production]); with no references the evaluation tables are empty.
 
 Leakage: a fused frame is `calibration` only when every contributing source frame is calibration, `holdout`
-only when every one is holdout; anything else is `mixed` and excluded from fitting and evaluation.
+only when every one is holdout; anything else is `mixed`. fusion.fit_split may be one split or a list (e.g.
+[calibration, dev]): a frame is used for fitting when the splits of all its source frames are in that list, so a
+frame with any holdout source is never fitted on. Evaluation uses frames whose sources are all eval_split.
+
+Unfitted availability patterns (fusion.unfitted, default `pooled`): a single-source pattern with too few samples
+or positives is fitted on every sample where that source is present (its own pattern + `both`); `both` with too few
+samples is the equal-weight average of the two single-source pools (m_f = (m_f,tempo + m_f,goes) / 2), which does
+not double-count the shared prior. `unit` keeps the earlier behaviour (bias 0, unit weights). The fallback used
+for each pattern is written to fusion_model_<grid>.json (`fallback`).
 """
 
 from __future__ import annotations
@@ -359,6 +367,15 @@ def frame_split(layers: dict[str, Layer | None]) -> str:
 # combination rules
 # ---------------------------------------------------------------------------
 
+def frame_parts(layers: dict[str, Layer | None]) -> set[str]:
+    """Splits of the source frames contributing to a fused frame."""
+    parts = set()
+    for L in layers.values():
+        if L is not None:
+            parts |= set(L.split.split("|"))
+    return parts
+
+
 def avail(layers):
     return {k: (np.isfinite(L.m) if L is not None else None) for k, L in layers.items()}
 
@@ -401,9 +418,13 @@ def rule(method: str, pt, pg):
 class LogLinearPool:
     """m_f = b_k + sum_i w_ki m_i, s_f^2 = sum_i w_ki^2 s_i^2 per availability pattern k."""
 
-    def __init__(self, l2: float = 1e-3):
+    def __init__(self, l2: float = 1e-3, unfitted: str = "pooled"):
         self.params: dict[str, np.ndarray] = {}
+        self.fallback: dict[str, str] = {}
         self.l2 = l2
+        self.unfitted = str(unfitted).lower()
+        if self.unfitted not in ("pooled", "unit"):
+            raise ValueError(f"fusion.unfitted must be pooled or unit, not {unfitted!r}")
 
     @staticmethod
     def _design(k, mt, mg):
@@ -411,27 +432,63 @@ class LogLinearPool:
         cols = [c for c, o in zip((mt, mg), on) if o]
         return np.stack(cols, 1)
 
+    @staticmethod
+    def _enough(d):
+        if d is None or len(d["y"]) < 20:
+            return False
+        npos = int(d["y"].sum())
+        return npos >= 2 and len(d["y"]) - npos >= 2
+
+    def _fit_pattern(self, k, d):
+        M = self._design(k, d["mt"], d["mg"])
+        S = self._design(k, d["st"], d["sg"])
+        y, w = d["y"].astype(float), d["w"] / d["w"].sum()
+
+        def nll(th):
+            mf = th[0] + M @ th[1:]
+            sf = np.sqrt((S ** 2) @ (th[1:] ** 2))
+            p = np.clip(logit_normal_mean(mf, sf), EPS, 1 - EPS)
+            return -(w * (y * np.log(p) + (1 - y) * np.log1p(-p))).sum() + self.l2 * (th[1:] ** 2).sum()
+
+        x0 = np.r_[0.0, np.ones(M.shape[1])]
+        res = minimize(nll, x0, method="L-BFGS-B", bounds=[(-20, 20)] + [(0.0, 5.0)] * M.shape[1])
+        LOG.info("log-linear pool %s: b=%.3f w=%s (n=%d, pos=%d)", k, res.x[0], np.round(res.x[1:], 3),
+                 len(y), int(y.sum()))
+        return res.x
+
     def fit(self, samples: dict[str, dict[str, np.ndarray]]):
-        for k, d in samples.items():
-            if d is None or len(d["y"]) < 20 or d["y"].sum() < 2:
-                LOG.warning("pattern %s: too few calibration samples; using unit weights", k)
-                self.params[k] = np.r_[0.0, np.ones(sum(PATTERNS[k]))]
+        for k in PATTERNS:                                  # patterns with enough samples of their own
+            d = samples.get(k)
+            if self._enough(d):
+                self.params[k], self.fallback[k] = self._fit_pattern(k, d), "fitted"
+        for k in PATTERNS:
+            if k in self.params:
                 continue
-            M = self._design(k, d["mt"], d["mg"])
-            S = self._design(k, d["st"], d["sg"])
-            y, w = d["y"].astype(float), d["w"] / d["w"].sum()
-
-            def nll(th):
-                mf = th[0] + M @ th[1:]
-                sf = np.sqrt((S ** 2) @ (th[1:] ** 2))
-                p = np.clip(logit_normal_mean(mf, sf), EPS, 1 - EPS)
-                return -(w * (y * np.log(p) + (1 - y) * np.log1p(-p))).sum() + self.l2 * (th[1:] ** 2).sum()
-
-            x0 = np.r_[0.0, np.ones(M.shape[1])]
-            res = minimize(nll, x0, method="L-BFGS-B", bounds=[(-20, 20)] + [(0.0, 5.0)] * M.shape[1])
-            self.params[k] = res.x
-            LOG.info("log-linear pool %s: b=%.3f w=%s (n=%d, pos=%d)", k, res.x[0], np.round(res.x[1:], 3),
-                     len(y), int(y.sum()))
+            if self.unfitted == "unit":
+                LOG.warning("pattern %s: too few calibration samples; using unit weights", k)
+                self.params[k], self.fallback[k] = np.r_[0.0, np.ones(sum(PATTERNS[k]))], "unit"
+                continue
+            if k != "both":                                 # single source: every sample where it is present
+                src = "mt" if k == "tempo_only" else "mg"
+                parts = [samples[j] for j in (k, "both") if samples.get(j) is not None
+                         and np.isfinite(samples[j][src]).any()]
+                pooled = {f: np.concatenate([d[f] for d in parts]) for f in parts[0]} if parts else None
+                if pooled is not None:
+                    ok = np.isfinite(pooled[src])
+                    pooled = {f: v[ok] for f, v in pooled.items()}
+                if self._enough(pooled):
+                    LOG.warning("pattern %s: too few own samples; fitted on all %s samples (%d)", k,
+                                "TEMPO" if src == "mt" else "GOES", len(pooled["y"]))
+                    self.params[k], self.fallback[k] = self._fit_pattern(k, pooled), "pooled_single_source"
+                else:
+                    LOG.warning("pattern %s: no usable samples; source probability used as is", k)
+                    self.params[k], self.fallback[k] = np.r_[0.0, 1.0], "source_as_is"
+        if "both" not in self.params:                       # equal-weight average of the single-source pools
+            t, g = self.params["tempo_only"], self.params["goes_only"]
+            self.params["both"] = np.r_[0.5 * (t[0] + g[0]), 0.5 * t[1], 0.5 * g[1]]
+            self.fallback["both"] = "average_of_single_source"
+            LOG.warning("pattern both: too few calibration samples; equal-weight average of the single-source "
+                        "pools (b=%.3f w=%s)", self.params["both"][0], np.round(self.params["both"][1:], 3))
         return self
 
     def predict(self, layers, shape):
@@ -453,7 +510,8 @@ class LogLinearPool:
 
     def describe(self):
         return {k: {"bias": float(v[0]), "weights": dict(zip([s for s, o in zip(SOURCES, PATTERNS[k]) if o],
-                                                               map(float, v[1:])))} for k, v in self.params.items()}
+                                                               map(float, v[1:]))),
+                    "fallback": getattr(self, "fallback", {}).get(k, "fitted")} for k, v in self.params.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -517,10 +575,25 @@ def iterate(al: Aligner, grid: Grid, splits=None, select=None):
         yield t, sp, layers
 
 
+def fit_splits(split) -> set[str]:
+    """fusion.fit_split as a set (one split name or a list)."""
+    out = {split} if isinstance(split, str) else set(split or ["calibration"])
+    if "holdout" in out:
+        raise ValueError("fusion.fit_split must not include holdout")
+    return out
+
+
 def collect(al, grid, refname, refs, split, rng, fc):
-    """Calibration samples per availability pattern: (mt, st, mg, sg, y, w) + baseline probabilities."""
+    """Calibration samples per availability pattern: (mt, st, mg, sg, y, w) + baseline probabilities.
+    split: one split or a list; a frame is used when the splits of all its source frames are in it."""
     out = {k: [] for k in PATTERNS}
-    for t, sp, layers in iterate(al, grid, {split}):
+    allowed = fit_splits(split)
+    nf = {}
+    for t, sp, layers in iterate(al, grid):
+        parts = frame_parts(layers)
+        if not parts or not parts <= allowed:
+            continue
+        nf[sp] = nf.get(sp, 0) + 1
         R = ref_on_grid(refs[refname], t, grid)
         if R is None:
             continue
@@ -536,6 +609,7 @@ def collect(al, grid, refname, refs, split, rng, fc):
             out[k].append(dict(mt=g(layers.get("tempo"), "m"), st=g(layers.get("tempo"), "s"),
                                mg=g(layers.get("goes"), "m"), sg=g(layers.get("goes"), "s"),
                                y=y.ravel()[ii], w=ww))
+    LOG.info("fit frames by split (fit_split %s): %s", sorted(allowed), nf)
     return {k: ({f: np.concatenate([d[f] for d in v]) for f in v[0]} if v else None) for k, v in out.items()}
 
 
@@ -551,7 +625,7 @@ def fit(cfg, product, sources, grids, al):
         samples = collect(al, grid, refname, refs, fc.get("fit_split", "calibration"), rng, fc)
         n = {k: (0 if v is None else int(len(v["y"]))) for k, v in samples.items()}
         LOG.info("grid %s: calibration samples %s", gname, n)
-        pool = LogLinearPool(float(fc.get("l2", 1e-3))).fit(samples)
+        pool = LogLinearPool(float(fc.get("l2", 1e-3)), fc.get("unfitted", "pooled")).fit(samples)
         # recalibration + threshold on the same calibration samples, using the fused probabilities
         P, Y, W, B = [], [], [], {b: [] for b in BASELINES}
         for k, d in samples.items():
@@ -589,6 +663,7 @@ def fit(cfg, product, sources, grids, al):
         models[gname] = {"pool": pool, "calibrator": cal, "threshold": thr, "baseline_thresholds": bthr}
         U.save_json(out / f"fusion_model_{gname}.json", {
             "product": product, "grid": gname, "fit_reference": refname, "samples": n,
+            "fit_split": sorted(fit_splits(fc.get("fit_split", "calibration"))),
             "log_linear_pool": pool.describe(), "recalibration": None if cal is None else cal.describe(),
             "threshold": thr, "baseline_thresholds": bthr, f"calibration_{fc.get('threshold_metric', 'f1')}": score,
             "temporal": cfg.get("temporal", {}), "change_of_support": cfg.get("change_of_support", {})})
