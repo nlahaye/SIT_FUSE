@@ -33,7 +33,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yaml
-from matplotlib.colors import ListedColormap, BoundaryNorm, Normalize
+from matplotlib.colors import ListedColormap, BoundaryNorm, Normalize, LinearSegmentedColormap
 
 from uq_viz import data as D
 from uq_viz import plotting as P
@@ -216,7 +216,11 @@ def pick_cases(fr: pd.DataFrame, grid, cc: dict) -> list[pd.Timestamp]:
 
 def fig_cases(fdir: Path, product, grid, times, refs, thr_default, basemap, extent, out, fmt):
     idx = D.GeoProductIndex(fdir / grid, product, ["fused"])
-    prob = ListedColormap(plt.get_cmap("YlOrRd")(np.linspace(0.05, 1, 256)))
+    # smoke: teal -> blue (uq_viz.overlay.SMOKE_CMAP_COLORS) so it is not confused with the red fire colours
+    if product == "smoke":
+        prob = LinearSegmentedColormap.from_list("smoke_teal_blue", ["#7fcdbb", "#41b6c4", "#1d91c0", "#225ea8", "#0c2c84"])
+    else:
+        prob = ListedColormap(plt.get_cmap("YlOrRd")(np.linspace(0.05, 1, 256)))
     agree_cm, agree_nm = P.diff_cmap()
     nsrc_cm, nsrc_nm = ListedColormap(["#7fc97f", "#d95f02"]), BoundaryNorm([0.5, 1.5, 2.5], 2)
     for t in times:

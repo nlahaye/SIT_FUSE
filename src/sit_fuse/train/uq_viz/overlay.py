@@ -558,9 +558,25 @@ class FieldSource:
 # rendering
 # ---------------------------------------------------------------------------
 
+# Smoke uses a teal -> blue ramp so it cannot be confused with the red/orange fire colours.
+SMOKE_CMAP_NAME = "smoke_teal_blue"
+SMOKE_CMAP_COLORS = ["#7fcdbb", "#41b6c4", "#1d91c0", "#225ea8", "#0c2c84"]
+
+
+def register_smoke_cmap():
+    """Register the teal -> blue smoke colormap with matplotlib (idempotent) and return its name."""
+    import matplotlib
+    from matplotlib.colors import LinearSegmentedColormap
+    if SMOKE_CMAP_NAME not in matplotlib.colormaps:
+        matplotlib.colormaps.register(LinearSegmentedColormap.from_list(SMOKE_CMAP_NAME, SMOKE_CMAP_COLORS))
+    return SMOKE_CMAP_NAME
+
+
+register_smoke_cmap()
+
 DEFAULT_STYLE = {
-    "smoke": {"cmap": "cool", "alpha_max": 0.65, "p_min": 0.15, "p_max": 0.9, "alpha_gamma": 1.0,
-              "contour": True, "contour_color": "#ff00ff", "points": False, "label": "P(smoke)"},
+    "smoke": {"cmap": SMOKE_CMAP_NAME, "alpha_max": 0.65, "p_min": 0.15, "p_max": 0.9, "alpha_gamma": 1.0,
+              "contour": True, "contour_color": "#00e5ff", "points": False, "label": "P(smoke)"},
     "fire": {"cmap": "autumn_r", "alpha_max": 0.9, "p_min": 0.05, "p_max": 0.7, "alpha_gamma": 0.7,
              "contour": True, "contour_color": "#ff2a00", "points": True, "point_color": "#ff2a00",
              "label": "P(fire)"},
@@ -568,8 +584,9 @@ DEFAULT_STYLE = {
 # field styles (kind: field; FieldSource layers such as NO2): cmap, vmin, vmax, scale (linear | log), alpha_max
 # (constant where the field is finite), only_mask (draw only the outlined cells), contour, contour_color, label,
 # outline_label, outline_only (draw only the mask contour, no colour layer and no colourbar of its own, e.g.
-# near-fire cells over an NO2 panel); the "no2" entry is the default for TEMPO NO2 vertical columns (molecules cm-2)
-DEFAULT_STYLE["no2"] = {"kind": "field", "cmap": "viridis", "vmin": 1e15, "vmax": 2e16, "scale": "log",
+# near-fire cells over an NO2 panel); the "no2" entry is the default for TEMPO NO2 vertical columns (molecules cm-2),
+# drawn with jet so the highest columns are red
+DEFAULT_STYLE["no2"] = {"kind": "field", "cmap": "jet", "vmin": 1e15, "vmax": 2e16, "scale": "log",
                         "alpha_max": 0.8, "contour": True, "contour_color": "#ffffff", "contour_width": 0.6,
                         "points": False, "only_mask": False, "label": "TEMPO tropospheric NO2 (molecules cm$^{-2}$)",
                         "outline_label": "outline = smoke-recovered cells"}

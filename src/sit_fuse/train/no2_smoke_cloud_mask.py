@@ -736,6 +736,10 @@ def figures(cfg, df, s):
     # maps for the scans with the largest added area
     k = int(cfg.get("figures", {}).get("maps_per_case", 3))
     cmap_cls = ListedColormap(["#4d9de0", "#bdbdbd", "#e15554", "#7a306c", "#3d3d3d"])
+    from matplotlib.colors import LinearSegmentedColormap
+    # same teal -> blue smoke ramp as uq_viz.overlay (kept local so this script has no uq_viz import)
+    smoke_cmap = LinearSegmentedColormap.from_list(
+        "smoke_teal_blue", ["#7fcdbb", "#41b6c4", "#1d91c0", "#225ea8", "#0c2c84"])
     root = Path(cfg["output_dir"]) / "rasters"
     for case, g in d.groupby("case"):
         for r in g.nlargest(k, "added_km2").itertuples():
@@ -754,10 +758,10 @@ def figures(cfg, df, s):
             fire_map = "near_fire" in A and np.isfinite(A["near_fire"]).any()
             fig, ax = plt.subplots(1, 6 if fire_map else 5, figsize=(22.5 if fire_map else 19, 3.8))
             panels = [("eff_cloud_fraction", "effective cloud fraction", "Blues_r", 0, 1),
-                      (f"{v0}_smoke_p", "SIT-FUSE fused smoke p", "magma", 0, 1),
+                      (f"{v0}_smoke_p", "SIT-FUSE fused smoke p", smoke_cmap, 0, 1),
                       ("mask_class", "class", cmap_cls, 0.5, 5.5),
-                      ("no2_cloud_mask_only", "trop. NO2, cloud mask", "viridis", 0, vmax),
-                      ("no2_smoke_aware_mask", "trop. NO2, cloud + smoke", "viridis", 0, vmax)]
+                      ("no2_cloud_mask_only", "trop. NO2, cloud mask", "jet", 0, vmax),
+                      ("no2_smoke_aware_mask", "trop. NO2, cloud + smoke", "jet", 0, vmax)]
             if fire_map:
                 panels.append(("fire_distance_km", "distance to SIT-FUSE fire (km)", "inferno_r", 0,
                                float((cfg.get("fire") or {}).get("max_distance_km", 200))))

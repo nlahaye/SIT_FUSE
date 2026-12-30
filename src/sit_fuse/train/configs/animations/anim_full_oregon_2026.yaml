@@ -52,7 +52,7 @@ panels:
   - {title: Fused fire (GOES grid), obs: goes, overlays: [fused_fire]}
 
 style:
-  smoke: {cmap: cool, alpha_max: 0.65, p_min: 0.15, p_max: 0.9, contour: true}
+  smoke: {cmap: smoke_teal_blue, alpha_max: 0.65, p_min: 0.15, p_max: 0.9, contour: true}
   # fire cutoffs are far below 0.05 (holdout HGB: GOES 0.006, TEMPO 0.024), so ramp fire in log10(p)
   fire:  {cmap: autumn_r, alpha_max: 0.9, scale: log, p_min: 0.002, p_max: 0.3, alpha_gamma: 0.7, points: true, point_size: 3}
 rgb_enhance: {method: hist, strength: 0.5, sharpen: 0.5, sample_frames: 12}

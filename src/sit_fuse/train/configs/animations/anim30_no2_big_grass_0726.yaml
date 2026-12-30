@@ -64,8 +64,8 @@ panels:
   - {title: NO2 recovered under smoke only, obs: tempo_rgb, overlays: [no2_added, no2_fire]}
 
 style:
-  smoke: {cmap: cool, alpha_max: 0.65, p_min: 0.15, p_max: 0.9, contour: true}
-  no2:   {cmap: viridis, vmin: 1.0e+15, vmax: 2.0e+16, scale: log, alpha_max: 0.85, contour: true, contour_color: "#ffffff"}
+  smoke: {cmap: smoke_teal_blue, alpha_max: 0.65, p_min: 0.15, p_max: 0.9, contour: true}
+  no2:   {cmap: jet, vmin: 1.0e+15, vmax: 2.0e+16, scale: log, alpha_max: 0.85, contour: true, contour_color: "#ffffff"}
   no2_plain: {base: no2, contour: false, outline_label: null}
   no2_recovered: {base: no2, only_mask: true, contour: true}            # same colour scale: shares the NO2 colourbar
   no2_fire:  {base: no2, outline_only: true, contour: true, contour_color: "#ff8c00", contour_width: 0.9, outline_label: "orange outline = within 10 km of SIT-FUSE fire"}
