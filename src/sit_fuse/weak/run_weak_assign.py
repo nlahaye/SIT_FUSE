@@ -994,7 +994,7 @@ def stage_evaluate(cfg, vname, force=False):
     bins = tuple(ev.get("size_bins") or DEFAULT_BINS)
     maxpx = int(ev.get("max_pixels_per_scene", 200_000))
     rows = []
-    status = dict(variant=vname, independent=indep, teacher=teachers[:1])
+    status = dict(variant=vname, independent=indep, teacher=teachers)
     if pr.empty or not indep:
         status["status"] = "no_independent_references"
         LOG.warning("%s: no independent references / pairs to evaluate", vname)
@@ -1015,7 +1015,13 @@ def stage_evaluate(cfg, vname, force=False):
             continue
         tp = np.full(g.shape, np.nan, np.float32)
         cell = np.full(g.shape, -1, np.int64)
-        tm = pr[(pr.model == p.model) & (pr.scene == p.scene) & pr.ref.isin(teachers[:1]) & pr.primary]
+        # first teacher (in the variant's order) that has a pair for this scene: a teacher with no granules (e.g.
+        # FDCC absent from a tier) must not leave every scene without teacher cells (empty size bins)
+        tm = pr.iloc[0:0]
+        for tname in teachers:
+            tm = pr[(pr.model == p.model) & (pr.scene == p.scene) & (pr.ref == tname) & pr.primary]
+            if len(tm):
+                break
         if len(tm):
             tri, tr, crs, shape, _, _, _ = read_ref_window(tm.ref_path.iloc[0], refs_all[tm.ref.iloc[0]], g)
             rr, cc = footprint_index(g.transform, g.shape, g.crs, tr, shape, crs)
@@ -1115,15 +1121,21 @@ def stage_summary(cfg):
             px[k] = pd.read_parquet(f)
         else:
             LOG.warning("summary: no evaluation pixels for %s", k)
+    syn = _out(cfg, "synthetic.json")
+    syn_ok = bool(json.load(open(syn)).get("passed")) if os.path.exists(syn) else False
     out = dict(variants=sorted(vs), evaluated=sorted(px), e0=e0, weak=weak)
-    if not px:
-        out.update(status="no_evaluations", beats_e0=False, subpixel_skill=False, calibrated=False)
+    if not px:   # no fine-reference pixels in the held-out split: still report the (data-free) synthetic check
+        out.update(status="no_evaluations", beats_e0=False, subpixel_skill=False, calibrated=False,
+                   synthetic_passed=syn_ok, synthetic_present=os.path.exists(syn))
         _wjson(_out(cfg, "weak_summary.json"), out)
         return out
     base = None
     for k, d in px.items():
         d = d[["key", "pix", "label", "group", "ref", "p"]].rename(columns={"p": f"p__{k}"})
+        d[f"p__{k}"] = d[f"p__{k}"].astype(np.float32)
         base = d if base is None else base.merge(d, on=["key", "pix", "label", "group", "ref"], how="outer")
+        del d
+    px = {k: None for k in px}
     from sit_fuse.evaluation.reference_eval import brier
     scores = []
     for rn, g in base.groupby("ref"):
@@ -1139,16 +1151,23 @@ def stage_summary(cfg):
     best_w = sc[sc.variant.isin(cand_w)].groupby("variant").brier.mean().idxmin() if cand_w else None
     best_0 = sc[sc.variant.isin(cand_0)].groupby("variant").brier.mean().idxmin() if cand_0 else None
     comps = []
+    fb = gate.get("ci_fallback_group", "key")   # scene|reference key when the held-out set has < min_groups days
+    fb = None if fb in (None, False, "none") else fb
+    min_pos = int(gate.get("min_positives", 30))
     if best_w and best_0:
         for rn, g in base.groupby("ref"):
             d = paired_difference(g, f"p__{best_w}", f"p__{best_0}", metric="brier",
-                                  n_boot=int(gate.get("n_boot", 500)))
+                                  n_boot=int(gate.get("n_boot", 500)), fallback_group_col=fb,
+                                  min_groups=int(gate.get("min_groups", 3)))
             comps.append(dict(ref=rn, a=best_w, b=best_0, **d))
     comp = pd.DataFrame(comps)
+    if len(comp):   # too few positives / negatives, or a validation-only (ground) reference: reported, not judged
+        vo = {k for k, v in (cfg.get("references") or {}).items() if v.get("role") == "validation_only"}
+        comp["counts"] = (comp.n_pos >= min_pos) & (comp.n_neg >= min_pos) & ~comp.ref.isin(vo)
     _wcsv(_out(cfg, "weak_vs_e0.csv"), comp)
     need = int(gate.get("min_refs_beaten", 1))
-    beaten = int((comp.hi < 0).sum()) if len(comp) else 0
-    worse = int((comp.lo > 0).sum()) if len(comp) else 0
+    beaten = int(((comp.hi < 0) & comp.counts).sum()) if len(comp) else 0
+    worse = int(((comp.lo > 0) & comp.counts).sum()) if len(comp) else 0
     beats = bool(beaten >= need and worse == 0)
     sub_bins = gate.get("subpixel_bins") or ["(0,0.01]", "(0.01,0.05]"]
     sub_ok, cal_ok, max_ece = False, False, None
@@ -1163,16 +1182,15 @@ def stage_summary(cfg):
                         sub_ok = True
             max_ece = s.get("max_ece")
             cal_ok = bool(max_ece is not None and max_ece <= float(gate.get("max_ece", 0.1)))
-    syn = _out(cfg, "synthetic.json")
-    syn_ok = bool(json.load(open(syn)).get("passed")) if os.path.exists(syn) else False
     unc = {}
     if best_w and os.path.exists(_out(cfg, best_w, "fit.json")):
         f = json.load(open(_out(cfg, best_w, "fit.json")))
         unc = {m: d.get("uncertainty") for m, d in (f.get("models") or {}).items()}
     abl = sc[sc.variant.str.contains("_minus_")].to_dict("records") if len(sc) else []
+    out.update(ci_group_levels=sorted(set(comp.group_level)) if len(comp) and "group_level" in comp else [])
     out.update(status="ok", best_weak=best_w, best_e0=best_0, beats_e0=beats, n_refs_beaten=beaten,
                n_refs_worse=worse, subpixel_skill=sub_ok, calibrated=cal_ok, max_ece=max_ece,
-               synthetic_passed=syn_ok, uncertainty_parts=unc, ablations=abl,
+               synthetic_passed=syn_ok, synthetic_present=os.path.exists(syn), uncertainty_parts=unc, ablations=abl,
                comparisons=comp.to_dict("records") if len(comp) else [])
     _wjson(_out(cfg, "weak_summary.json"), out)
     return out

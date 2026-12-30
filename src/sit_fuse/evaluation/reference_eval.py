@@ -150,19 +150,26 @@ def evaluate_table(df: pd.DataFrame, p_col="p", label_col="label", group_col="gr
 
 
 def paired_difference(df: pd.DataFrame, a: str, b: str, label_col="label", group_col="group", metric="brier",
-                      n_boot=500, seed=0):
+                      n_boot=500, seed=0, fallback_group_col=None, min_groups=3):
     """Grouped-bootstrap difference metric(a) - metric(b) on the SAME pixels (both finite). Negative = a better
-    for loss-type metrics (brier, logloss, ece). Returns dict(diff, lo, hi, p_better)."""
+    for loss-type metrics (brier, logloss, ece). Returns dict(diff, lo, hi, p_better, n_groups, group_level, n_pos).
+    With fewer than `min_groups` groups and `fallback_group_col` present (e.g. scene), the bootstrap resamples that
+    finer unit instead; group_level records which one was used (finer units are correlated: a weaker interval)."""
     lab = df[label_col].values
     m = np.isin(lab, (POS, NEG)) & np.isfinite(df[a].values) & np.isfinite(df[b].values)
     y = (lab[m] == POS).astype(float)
     pa, pb = df[a].values[m], df[b].values[m]
+    level = group_col
     g = pd.factorize(df[group_col].values[m])[0] if group_col in df else np.zeros(m.sum(), int)
+    if len(np.unique(g)) < min_groups and fallback_group_col and fallback_group_col in df:
+        g, level = pd.factorize(df[fallback_group_col].values[m])[0], fallback_group_col
     f = {"brier": brier, "logloss": logloss, "ece": ece, "auprc": lambda p, y: -auprc(p, y)}[metric]
-    d0 = f(pa, y) - f(pb, y)
+    d0 = f(pa, y) - f(pb, y) if m.any() else np.nan
     ug = np.unique(g)
-    if len(ug) < 3:
-        return dict(diff=d0, lo=np.nan, hi=np.nan, p_better=np.nan, n_groups=len(ug))
+    n_pos, n_neg = int(y.sum()), int(len(y) - y.sum())
+    if len(ug) < min_groups:
+        return dict(diff=d0, lo=np.nan, hi=np.nan, p_better=np.nan, n_groups=len(ug), group_level=level, n_pos=n_pos,
+                    n_neg=n_neg)
     rng = np.random.default_rng(seed)
     members = {u: np.flatnonzero(g == u) for u in ug}
     ds = []
@@ -171,4 +178,5 @@ def paired_difference(df: pd.DataFrame, a: str, b: str, label_col="label", group
         ds.append(f(pa[ix], y[ix]) - f(pb[ix], y[ix]))
     ds = np.array(ds)
     return dict(diff=float(d0), lo=float(np.percentile(ds, 5)), hi=float(np.percentile(ds, 95)),
-                p_better=float((ds < 0).mean()), n_groups=int(len(ug)))
+                p_better=float((ds < 0).mean()), n_groups=int(len(ug)), group_level=level, n_pos=n_pos,
+                n_neg=n_neg)

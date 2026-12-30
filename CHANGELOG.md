@@ -7,12 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - 2026-12-17
 ### Fixed
+- `evaluation.reference_eval.paired_difference`: `fallback_group_col` / `min_groups`. With fewer than `min_groups` groups
+  (e.g. one held-out day) the bootstrap resamples the finer unit (scene) instead; returns `group_level`, `n_pos`, `n_neg`.
+- `weak.run_weak_assign` evaluate: the size-bin teacher is the first teacher of the variant that has a pair for the
+  scene (a teacher without granules, e.g. FDCC, left every size bin empty).
+- `weak.run_weak_assign` summary: `gate.ci_fallback_group` (default `key`, scene|reference; `none` to switch off),
+  `gate.min_positives` (default 30, positives and negatives); comparisons below the floor or on `role:
+  validation_only` references are reported with `counts: false` and not judged; `ci_group_levels` recorded;
+  `synthetic_passed` is reported for cases without evaluation pixels too (was always false there).
 - `inference/generate_output.py`: a scene with no valid samples (e.g. AirMSPI over open ocean with a channel all fill) is skipped with a warning instead of stopping inference with `AttributeError: 'NoneType' object has no attribute 'shape'`; the other scenes are still written and `make_full_geo` counts it as no_output.
 
 ### Added
-- `encoder_type: eofm`: Prithvi-EO-2.0 and DOFA encoders, frozen or with LoRA, in the deep-cluster pipeline
-  (`models/encoders/eofm_encoder.py`, `models/deep_cluster/eofm_dc.py`). Reads the official checkpoints without extra
-  dependencies. Based on the Prithvi / SIT-FUSE work of Ruoyan Gong (https://github.com/ryG02/Prithvi_SIT-FUSE).
 - `sit_fuse.weak.run_weak_assign`: an empty scene list no longer fails `index` / `fit` / `evaluate`; the stages warn and
   report `no_scenes`, and the index is rebuilt when it was empty or `scenes_csv` is newer.
 - `sit_fuse.evaluation.point_obs`: point observations (ground networks, in-situ monitors) against probability
