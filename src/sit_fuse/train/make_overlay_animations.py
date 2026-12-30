@@ -183,8 +183,9 @@ def build(cfg: dict, base: Path, sample_enhance: bool = False, cache_dir=None):
         times = pd.Series({f: min(v) for f, v in ids.items()}).sort_values()
     else:
         ts = []
-        for o in obs.values():
-            if isinstance(o, O.GoesRGB):
+        from_products = str(fc.get("times_from", "all")).lower() == "products"   # products: frame times = GOES / fused
+        for o in obs.values():                                                   # product scenes, not other GOES files
+            if isinstance(o, O.GoesRGB) and not from_products:
                 ts += list(o.df.time)
         for p in prods.values():
             if p.sensor in ("goes", "fused"):
