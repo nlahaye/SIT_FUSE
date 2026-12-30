@@ -165,7 +165,7 @@ def load_frozen_encoder(yml_conf, dataset, accelerator):
             param.requires_grad = False
         encoder.eval()
 
-    elif encoder_type is not None and encoder_type == "ijepa" or encoder_type == "clay" or encoder_type == "mae":
+    elif encoder_type is not None and encoder_type == "ijepa" or encoder_type == "clay" or encoder_type == "mae" or encoder_type == "eofm":
         in_chans = yml_conf["data"]["tile_size"][2]
         tile_size = yml_conf["data"]["tile_size"][0]
 

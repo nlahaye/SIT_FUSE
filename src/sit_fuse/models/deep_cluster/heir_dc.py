@@ -16,6 +16,7 @@ from sit_fuse.models.deep_cluster.dbn_dc import DBN_DC
 from sit_fuse.models.deep_cluster.cdbn_dc import CDBN_DC
 from sit_fuse.models.deep_cluster.clay_dc import Clay_DC
 from sit_fuse.models.deep_cluster.mae_dc import MAE_DC
+from sit_fuse.models.deep_cluster.eofm_dc import EOFM_DC
 from sit_fuse.models.deep_cluster.dc import DeepCluster
 from sit_fuse.models.deep_cluster.multi_prototypes import MultiPrototypes, OutputProjection, JEPA_Seg
 from sit_fuse.datasets.sf_dataset import SFDataset
@@ -135,6 +136,12 @@ class Heir_DC(pl.LightningModule):
             self.pretrained_model.eval()
             for param in self.pretrained_model.parameters():
                 param.requires_grad = False
+        elif encoder_type == "eofm":
+            self.pretrained_model = _load_pl(EOFM_DC, pretrained_model_path)
+            self.encoder = self.pretrained_model.segmentor.encoder
+            self.pretrained_model.eval()      # frozen parent model, as for mae
+            for param in self.pretrained_model.parameters():
+                param.requires_grad = False
         else: 
             self.pretrained_model = _load_pl(DeepCluster, pretrained_model_path) #Why arent these being saved
 
@@ -181,6 +188,8 @@ class Heir_DC(pl.LightningModule):
                 n_visible = 768
             elif self.encoder_type == "mae":
                 n_visible = 1024
+            elif self.encoder_type == "eofm":
+                n_visible = int(self.pretrained_model.segmentor.fusion.out_channels)
             elif self.encoder_type == "dbn":
                 encoder_output_size = (1, self.pretrained_model.pretrained_model.models[-1].n_hidden)
                 n_visible = encoder_output_size[1]
@@ -310,7 +319,7 @@ class Heir_DC(pl.LightningModule):
         dt = x.dtype
 
         fused_x = None
-        if self.encoder_type in ("ijepa", "mae") and hasattr(self.pretrained_model, "segmentor"):
+        if self.encoder_type in ("ijepa", "mae", "eofm") and hasattr(self.pretrained_model, "segmentor"):
             # parent probabilities softmax(seg_head(fused)) and the child-head embedding from one chunked encoder
             # pass (the probabilities come from the clean fused map, the embedding is perturbed if requested)
             from sit_fuse.models.deep_cluster.fused_chunks import tile_probs_embed
@@ -427,7 +436,7 @@ class Heir_DC(pl.LightningModule):
                 # fused embedding at the tile size, computed with the parent probabilities above
                 x = fused_x
 
-            elif self.encoder_type == "mae":
+            elif self.encoder_type in ("mae", "eofm"):
                 # fused embedding at the tile size, tile_chunk tiles at a time (computed with the parent
                 # probabilities above); the 4x MAE FPN maps are ~33 MB per tile otherwise
                 x = fused_x

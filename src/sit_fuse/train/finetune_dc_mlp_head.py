@@ -21,6 +21,7 @@ from sit_fuse.models.encoders.cnn_encoder import DeepConvEncoder
 from sit_fuse.models.encoders.pca_encoder import PCAEncoder
 from sit_fuse.models.deep_cluster.ijepa_dc import IJEPA_DC
 from sit_fuse.models.deep_cluster.mae_dc import MAE_DC
+from sit_fuse.models.deep_cluster.eofm_dc import EOFM_DC
 from sit_fuse.models.deep_cluster.dbn_dc import DBN_DC
 from sit_fuse.models.deep_cluster.byol_dc import BYOL_DC
 from sit_fuse.models.encoders.byol_pl import BYOL_Learner
@@ -463,6 +464,71 @@ def dc_MAE(yml_conf, dataset):
     trainer.fit(model, dataset)
 
 
+def dc_EOFM(yml_conf, dataset):
+
+    use_wandb_logger = yml_conf["logger"]["use_wandb"]
+    log_model = None
+    save_dir = yml_conf["output"]["out_dir"]
+    project = None
+    if use_wandb_logger:
+        log_model = yml_conf["logger"]["log_model"]
+        save_dir = os.path.join(yml_conf["output"]["out_dir"], yml_conf["logger"]["log_out_dir"])
+        project = yml_conf["logger"]["project"]
+
+    save_dir = os.path.join(save_dir, "full_model")
+
+    accelerator = yml_conf["cluster"]["training"]["accelerator"]
+    devices = yml_conf["cluster"]["training"]["devices"]
+    precision = yml_conf["cluster"]["training"]["precision"]
+    max_epochs = yml_conf["cluster"]["training"]["epochs"]
+    gradient_clip_val = yml_conf["cluster"]["training"]["gradient_clip_val"]
+
+    num_classes = yml_conf["cluster"]["num_classes"]
+
+    # eofm.mode decides what is trained: frozen = decoder and cluster head, lora = also the low-rank updates
+    training = yml_conf["cluster"]["training"]
+    model = EOFM_DC(yml_conf["eofm"], int(yml_conf["data"]["tile_size"][2]), num_classes,
+                    lr=float(training["learning_rate"]), weight_decay=float(training.get("weight_decay", 0.05)))
+    model.load_pretrained()
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"EOFM_DC: {n_train:,} of {sum(p.numel() for p in model.parameters()):,} parameters trained", flush=True)
+
+    lr_monitor = LearningRateMonitor(logging_interval="step")
+    model_summary = ModelSummary(max_depth=2)
+    checkpoint_callback = training_checkpoint(save_dir, "deep_cluster", max_epochs)
+
+    os.makedirs(save_dir, exist_ok=True)
+    if use_wandb_logger:
+
+        wandb_logger = WandbLogger(project=project, log_model=log_model, save_dir = save_dir)
+
+        trainer = pl.Trainer(
+            default_root_dir=save_dir,
+            accelerator=accelerator,
+            devices=devices,
+            strategy=get_strategy(devices, accelerator),
+            precision=precision,
+            max_epochs=max_epochs,
+            callbacks=[lr_monitor, model_summary, checkpoint_callback],
+            gradient_clip_val=gradient_clip_val,
+            logger=wandb_logger
+        )
+    else:
+        trainer = pl.Trainer(
+            default_root_dir=save_dir,
+            accelerator=accelerator,
+            devices=devices,
+            strategy=get_strategy(devices, accelerator),
+            precision=precision,
+            max_epochs=max_epochs,
+            callbacks=[lr_monitor, model_summary, checkpoint_callback],
+            gradient_clip_val=gradient_clip_val
+        )
+
+
+    trainer.fit(model, dataset)
+
+
 def dc_IJEPA(yml_conf, dataset):
 
     use_wandb_logger = yml_conf["logger"]["use_wandb"]
@@ -734,6 +800,8 @@ def run_tuning(yml_conf):
             dc_Clay(yml_conf, dataset)
         elif yml_conf["encoder_type"] == "mae":
             dc_MAE(yml_conf, dataset)
+        elif yml_conf["encoder_type"] == "eofm":
+            dc_EOFM(yml_conf, dataset)
         elif yml_conf["encoder_type"] == "pca":
             dc_PCA(yml_conf, dataset)
     else:

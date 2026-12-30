@@ -62,3 +62,11 @@ split, merge, unobserved and reappear events. Run with
 `python -m sit_fuse.tracking.run_tracking tracking.yaml --stage objects|crosswalk|motion|tracks|updates|evaluate|all`;
 finished outputs are skipped. Exports (`mask_<t>.tif`, `tracks.gpkg`) load in fire_spread_compare. An optical-flow
 motion provider is reserved for later integration.
+
+## Earth-observation foundation-model encoders
+
+`encoder_type: eofm` runs Prithvi-EO-2.0 or DOFA as the SIT-FUSE encoder, frozen or with LoRA, with the usual cluster
+heads. Config keys, checkpoint download and licences: `sit_fuse/models/encoders/eofm_encoder.py`. The integration
+builds on the work of Ruoyan Gong (Lehigh University), <https://github.com/ryG02/Prithvi_SIT-FUSE>. Models:
+[Prithvi-EO-2.0](https://huggingface.co/ibm-nasa-geospatial) (IBM / NASA, Apache-2.0) and
+[DOFA](https://github.com/zhu-xlab/DOFA) (code MIT, weights CC-BY-4.0).

@@ -342,11 +342,16 @@ def pretrain_IJEPA(yml_conf, dataset):
             strategy=get_strategy(devices, accelerator),
             precision=precision,
             max_epochs=max_epochs,
-            callbacks=[lr_monitor, model_summary],
+            callbacks=[lr_monitor, model_summary, checkpoint_callback],
             gradient_clip_val=gradient_clip_val
         )
 
     trainer.fit(model, dataset)
+
+    # dc_IJEPA reads <save_dir>/encoder.ckpt; make sure it exists whatever callbacks ran
+    ckpt_out = os.path.join(save_dir, "encoder.ckpt")
+    if not os.path.isfile(ckpt_out):
+        trainer.save_checkpoint(ckpt_out)
 
 
 def pretrain_BYOL(yml_conf, dataset):
@@ -502,6 +507,11 @@ def run_pretraining(yml_conf):
             pretrain_IJEPA(yml_conf, dataset)
         elif yml_conf["encoder_type"] == "mae":
             pretrain_MAE(yml_conf, dataset)
+        elif yml_conf["encoder_type"] == "eofm":
+            # pretrained elsewhere: check the weight file and record what is used (LoRA is trained in run_tuning)
+            from sit_fuse.models.encoders.eofm_encoder import write_provenance
+            write_provenance(yml_conf["eofm"], yml_conf["data"]["tile_size"][2],
+                             os.path.join(os.path.dirname(done), "eofm.json"))
         elif yml_conf["encoder_type"] == "byol":
             pretrain_BYOL(yml_conf, dataset)
         elif yml_conf["encoder_type"] == "pca":
@@ -520,7 +530,8 @@ def _encoder_artifact(encoder_type):
         return "rtdbn.ckpt"
     if "dbn" in et:
         return "dbn.ckpt"
-    return {"pca": "pca.pkl", "byol": "byol.ckpt", "ijepa": "encoder.ckpt", "mae": "encoder.ckpt"}.get(et)
+    return {"pca": "pca.pkl", "byol": "byol.ckpt", "ijepa": "encoder.ckpt", "mae": "encoder.ckpt",
+            "eofm": "eofm.json"}.get(et)
 
 
 def _missing_encoder_artifact(yml_conf, encoder_dir):
