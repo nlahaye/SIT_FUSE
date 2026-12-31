@@ -111,8 +111,9 @@ def _indexes(cfg, items: dict, kind):
 # ------------------------------------------------------------------ align
 def stage_align(cfg, shard=0, nshards=1):
     times = stage_times(cfg)
-    todo = [r for r in times.itertuples() if not os.path.exists(_stack_path(cfg, r.grid, r.event, r.time))]
-    todo = _shard(todo, shard, nshards)
+    # split first: shards that start later must see the same split, or frames are done twice and others never
+    todo = [r for r in _shard(list(times.itertuples()), shard, nshards)
+            if not os.path.exists(_stack_path(cfg, r.grid, r.event, r.time))]
     if not todo:
         LOG.info("align: nothing to do")
         return 0
@@ -144,8 +145,14 @@ def stage_align(cfg, shard=0, nshards=1):
                     ok &= dt <= 0
                 if not ok.any():
                     continue
-                best = idx[ok].assign(a=dt[ok].abs()).sort_values("a").iloc[0]
-                lab = A.read_reference(best.path, g, spec.min_pos_frac, spec.min_neg_frac)
+                near = idx[ok].assign(a=dt[ok].abs()).sort_values("a")
+                lab = A.read_reference(near.path.iloc[0], g, spec.min_pos_frac, spec.min_neg_frac)
+                if (cfg["references"][name] or {}).get("merge"):     # granules of one scan: nearest valid pixel in time
+                    for f in near.path.iloc[1:]:
+                        if not (lab == A.INVALID).any():
+                            break
+                        more = A.read_reference(f, g, spec.min_pos_frac, spec.min_neg_frac)
+                        lab = np.where(lab == A.INVALID, more, lab)
                 labels[name] = apply_negative_rule(lab, spec)
             A.save_stack(_stack_path(cfg, r.grid, r.event, t), M, S, X, labels, meta, t, g)
         except Exception as ex:  # noqa: BLE001 - warn and continue; the stage exits non-zero at the end
