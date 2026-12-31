@@ -433,6 +433,11 @@ def run_set(cfg, H, gs, grids, n_jobs, out):
     pats = {int(k): pattern_name(int(k), names) for k in np.unique(D["pattern"])}
     print(f"{gs}: {len(F)} frames, {len(D['frame']):,} pixels; " +
           ", ".join(f"{c}={n}" for c, n in F.case.value_counts().items()), flush=True)
+    for r in refs:
+        n = {c: tuple(int(((D["case"] == c) & (D[r] == v)).sum()) for v in (POS, NEG)) for c in F.case.unique()}
+        print(f"  {r} positive / negative pixels: " + ", ".join(f"{c}={a:,}/{b:,}" for c, (a, b) in n.items()), flush=True)
+        if not any(a for a, _ in n.values()):
+            LOG.warning("%s: reference %s has no positive pixels on any case", gs, r)
     cur = (H.get("current") or {}).get(gs)
     saved = None
     if cur and os.path.exists(cur):
