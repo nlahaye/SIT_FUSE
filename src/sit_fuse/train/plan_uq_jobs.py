@@ -78,6 +78,19 @@ def pool_cpus(spec):
     return resolve_num_threads(spec, available_cpus()) or available_cpus()
 
 
+def _python(py):
+    """Interpreter for the jobs: an absolute path as given; a bare name (python, python3) only when it is on PATH,
+    else this interpreter. Jobs run in a non-activated shell, where a bare python gives exit 127."""
+    import shutil
+    if not py:
+        return sys.executable
+    py = str(py)
+    if os.sep in py or shutil.which(py):
+        return py
+    print(f"python {py!r} is not on PATH; jobs use {sys.executable}", file=sys.stderr)
+    return sys.executable
+
+
 def _read(path):
     with open(path) as f:
         return yaml.safe_load(f) or {}
@@ -309,7 +322,7 @@ def build_plan(cfg, base_dir, resume=None):
             res.update({k: cap for k in low})
     train_workers = int(res.pop("train_workers", res["train"]))
     train_dir = ab(cfg.get("train_dir") or Path(__file__).resolve().parent)
-    py = cfg.get("python", sys.executable)
+    py = _python(cfg.get("python"))
     q = shlex.quote
 
     def tok(kind, name):                 # virtual paths joining stages across pipelines (provides / needs)

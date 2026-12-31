@@ -31,3 +31,13 @@ def test_no_cap_when_pool_larger(tmp_path):
 
 def test_pool_cpus():
     assert U.pool_cpus(8) == 8 and U.pool_cpus("6") == 6 and U.pool_cpus(-1) >= 1 and U.pool_cpus(True) is None
+
+
+def test_bare_python_not_on_path(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setenv("PATH", str(tmp_path))
+    c = _cfg(tmp_path, 8)
+    c["python"] = "python"
+    plan, _ = U.build_plan(c, tmp_path, False)
+    assert all(sys.executable in j["cmd"] for j in plan["jobs"])
+    assert U._python("/opt/x/bin/python") == "/opt/x/bin/python"
