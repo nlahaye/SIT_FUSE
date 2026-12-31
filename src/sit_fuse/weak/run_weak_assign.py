@@ -24,7 +24,8 @@ Config keys (see weak_assign.example.yaml):
   splits: {test_days, calibration_days, default}, fit_splits ([train, calibration]), eval_splits ([test])
   references: {name: {glob, role: teacher | independent | baseline, value_map | tristate, nodata, error_model,
                max_dt_minutes, match: time | stem, exclude_regex (default: FDCC sidecars), fraction_band | fraction_sidecar, fraction_scale, covariates: {name: {band, scale,
-               offset}}, psf_sigma, min_cover, derived_from, weight, alignment (overrides the variant's)}}
+               offset}}, psf_sigma, min_cover, derived_from, weight, cluster_weight_cap (fine references: most pixels one cluster of one scene
+               counts for; keeps the positive / negative ratio), alignment (overrides the variant's)}}
   variants: {name: {kind: resampled | majority | product | weak | self_train | patch, ...}}
       resampled  teacher nearest-resampled to the fine grid (E0)
       majority   positive fraction of the nearest-resampled teacher per cluster (E0, = current method on coarse
@@ -427,13 +428,17 @@ def _shifts(vspec, grid, spec):
     return sh, prior
 
 
-def collapse_pixels(k, lab, K, weight=1.0):
+def collapse_pixels(k, lab, K, weight=1.0, cluster_cap=None):
     """Pixel-footprint observation with an identity error model collapses to per-cluster positive / negative
-    counts (sufficient statistics): rows (cluster, y) with weight = count."""
+    counts (sufficient statistics): rows (cluster, y) with weight = count. cluster_cap: neighbouring pixels are not
+    independent, so one cluster counts for at most this many pixels per scene; its positive fraction is unchanged."""
     from scipy import sparse
     m = (k >= 0) & np.isin(lab, (POS, NEG))
     npos = np.bincount(k[m], weights=(lab[m] == POS).astype(float), minlength=K)
     nneg = np.bincount(k[m], weights=(lab[m] == NEG).astype(float), minlength=K)
+    if cluster_cap:
+        f = np.minimum(1.0, float(cluster_cap) / np.maximum(npos + nneg, 1.0))
+        npos, nneg = npos * f, nneg * f
     ks = np.concatenate([np.flatnonzero(npos), np.flatnonzero(nneg)])
     y = np.concatenate([np.ones((npos > 0).sum()), np.zeros((nneg > 0).sum())])
     w = np.concatenate([npos[npos > 0], nneg[nneg > 0]]) * weight
@@ -451,7 +456,8 @@ def build_observation(cfg, pair, spec, kidx, grid, K, vspec, rng):
     meta = dict(scene=pair["scene"], ref_path=pair["ref_path"])
     if not _is_coarse(ref_res_m, grid):
         lab = ref_on_grid(pair["ref_path"], spec, grid).ravel()
-        M, y, w = collapse_pixels(kidx, lab, K, float(spec.get("weight", 1.0)))
+        M, y, w = collapse_pixels(kidx, lab, K, float(spec.get("weight", 1.0)),
+                                  spec.get("cluster_weight_cap"))
         return Observation(pair["ref"], M, y, w=w, group=str(pair["group"]), meta=meta) if len(y) else None
     shifts, prior = _shifts(vspec, grid, spec)
     pad = max(abs(a) for sh in shifts for a in sh) if shifts else 0.0
@@ -941,7 +947,9 @@ def _resampled(cfg, v, pr, r, g):
 
 def _product_mask(v, r, g):
     files = sorted(glob.glob(v.get("glob", ""), recursive=True))
-    cand = [f for f in files if stem(f) in r.scene or r.scene in stem(f)]
+    strip = v.get("strip")          # regex removed from the product's stem before matching (e.g. a processing suffix)
+    name = {f: re.sub(strip, "", stem(f)) if strip else stem(f) for f in files}
+    cand = [f for f in files if name[f] and (name[f] in r.scene or r.scene in name[f])]
     if not cand:
         return None
     spec = dict(value_map=v.get("value_map") or {1: "POS", 0: "NEG"}, band=v.get("band", 1),
@@ -977,11 +985,14 @@ def stage_evaluate(cfg, vname, force=False):
     from sit_fuse.weak.footprint_ops import footprint_index
     odir = _out(cfg, vname, "evaluation")
     sp = os.path.join(odir, "summary.json")
-    if os.path.exists(sp) and not force:
-        return json.load(open(sp))
     vs = variants(cfg)
     v = vs[vname]
     ev = cfg.get("evaluation") or {}
+    report = [k for k in ev.get("report_only") or [] if k in (cfg.get("references") or {})]
+    if os.path.exists(sp) and not force:
+        old = json.load(open(sp))
+        if sorted(old.get("report_only") or []) == sorted(report):
+            return old                       # references added since -> evaluated again
     sc, pr = _tables(cfg)
     if sc.empty:
         LOG.warning("%s: no cluster scenes; not evaluated", vname)
@@ -994,13 +1005,13 @@ def stage_evaluate(cfg, vname, force=False):
     bins = tuple(ev.get("size_bins") or DEFAULT_BINS)
     maxpx = int(ev.get("max_pixels_per_scene", 200_000))
     rows = []
-    status = dict(variant=vname, independent=indep, teacher=teachers)
-    if pr.empty or not indep:
+    status = dict(variant=vname, independent=indep, report_only=report, teacher=teachers)
+    if pr.empty or not (indep or report):
         status["status"] = "no_independent_references"
         LOG.warning("%s: no independent references / pairs to evaluate", vname)
         _wjson(sp, status)
         return status
-    ip = pr[pr.ref.isin(indep) & pr.primary & pr.split.isin(eval_splits)]
+    ip = pr[pr.ref.isin(indep + report) & pr.primary & pr.split.isin(eval_splits)]
     for j, (_, p) in enumerate(ip.iterrows()):
         prod = _out(cfg, vname, "products", p.model, f"{p.scene}.tif")
         if not os.path.exists(prod):
@@ -1060,6 +1071,11 @@ def stage_evaluate(cfg, vname, force=False):
                             auprc=auprc(gdf.p.values[m], y) if 0 < y.sum() < len(y) else np.nan,
                             coverage=float(m.mean())))
     _wcsv(os.path.join(odir, "per_reference.csv"), pd.DataFrame(per_ref))
+    px = px[~px.ref.isin(report)].reset_index(drop=True)      # report-only references never enter the gated numbers
+    if px.empty:
+        status.update(status="no_matched_pixels", per_reference=per_ref)
+        _wjson(sp, status)
+        return status
     m = np.isfinite(px.p.values) & np.isfinite(px.teacher.values) & (px.cell.values >= 0)
     cc = pd.factorize(px.cell.values[m])[0] if m.any() else np.zeros(0, np.int64)
     sb = size_bin_skill(px.p.values[m], px.teacher.values[m], px.label.values[m], cc, bins,
@@ -1112,8 +1128,12 @@ def stage_summary(cfg):
     from sit_fuse.evaluation.reference_eval import paired_difference
     vs = variants(cfg)
     gate = cfg.get("gate") or {}
-    e0 = [k for k, v in vs.items() if v.get("kind") in ("resampled", "majority", "product")]
-    weak = [k for k, v in vs.items() if v.get("kind") in WEAK_KINDS + ("patch",) and not v.get("ablation_of")]
+    e0 = [k for k, v in vs.items() if v.get("kind") in ("resampled", "majority", "product")
+          and not v.get("report_only")]
+    weak = [k for k, v in vs.items() if v.get("kind") in WEAK_KINDS + ("patch",) and not v.get("ablation_of")
+            and not v.get("report_only")]
+    rep_v = [k for k, v in vs.items() if v.get("report_only")]
+    rep_r = list((cfg.get("evaluation") or {}).get("report_only") or [])
     px = {}
     for k in vs:
         f = _out(cfg, k, "evaluation", "pixels.parquet")
@@ -1146,6 +1166,24 @@ def stage_summary(cfg):
                 scores.append(dict(ref=rn, variant=k, n=int(m.sum()), brier=brier(g[f"p__{k}"].values[m], y[m])))
     sc = pd.DataFrame(scores)
     _wcsv(_out(cfg, "variant_scores.csv"), sc)
+    report = []                              # report-only variants vs E3 on every reference; never judged
+    if "E3" in px:
+        for rn, g in base.groupby("ref"):
+            for k in rep_v:
+                if k in px:
+                    report.append(dict(ref=rn, a=k, b="E3", **paired_difference(
+                        g, f"p__{k}", "p__E3", metric="brier", n_boot=int(gate.get("n_boot", 500)),
+                        fallback_group_col=gate.get("ci_fallback_group", "key") if gate.get(
+                            "ci_fallback_group", "key") not in (None, False, "none") else None,
+                        min_groups=int(gate.get("min_groups", 3)))))
+    base = base[~base.ref.isin(rep_r)]
+    if len(sc):
+        sc = sc[~sc.ref.isin(rep_r)]
+    if base.empty or sc.empty:
+        out.update(status="no_evaluations", beats_e0=False, subpixel_skill=False, calibrated=False,
+                   synthetic_passed=syn_ok, synthetic_present=os.path.exists(syn), report_only=report)
+        _wjson(_out(cfg, "weak_summary.json"), out)
+        return out
     cand_w = [k for k in weak if k in px]
     cand_0 = [k for k in e0 if k in px]
     best_w = sc[sc.variant.isin(cand_w)].groupby("variant").brier.mean().idxmin() if cand_w else None
@@ -1191,6 +1229,7 @@ def stage_summary(cfg):
     out.update(status="ok", best_weak=best_w, best_e0=best_0, beats_e0=beats, n_refs_beaten=beaten,
                n_refs_worse=worse, subpixel_skill=sub_ok, calibrated=cal_ok, max_ece=max_ece,
                synthetic_passed=syn_ok, synthetic_present=os.path.exists(syn), uncertainty_parts=unc, ablations=abl,
+               report_only=report,
                comparisons=comp.to_dict("records") if len(comp) else [])
     _wjson(_out(cfg, "weak_summary.json"), out)
     return out
@@ -1203,11 +1242,13 @@ def stage_diversity(cfg, force=False):
     split; diagnostic anchor only) -> diversity.json, diversity_pairs.csv (sit_fuse.weak.diversity)."""
     from sit_fuse.weak.diversity import teacher_diversity
     done = _out(cfg, "diversity.json")
-    if os.path.exists(done) and not force:
-        return json.load(open(done))
-    sc, pr = _tables(cfg)
     refs = cfg.get("references") or {}
     teach = [k for k, v in refs.items() if v.get("role", "teacher") == "teacher"]
+    if os.path.exists(done) and not force:
+        old = json.load(open(done))
+        if old.get("teachers", teach) == teach:
+            return old
+    sc, pr = _tables(cfg)
     indep = [k for k in (cfg.get("evaluation") or {}).get("independent") or [] if k in refs]
     if sc.empty or pr.empty or len(teach) < 1:
         out = dict(status="no_scenes" if sc.empty else "no_matchups")

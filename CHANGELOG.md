@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `inference/generate_output.py`: a scene with no valid samples (e.g. AirMSPI over open ocean with a channel all fill) is skipped with a warning instead of stopping inference with `AttributeError: 'NoneType' object has no attribute 'shape'`; the other scenes are still written and `make_full_geo` counts it as no_output.
 
 ### Added
+- `weak.run_weak_assign`: per-reference `cluster_weight_cap` (dense fine teachers), `report_only` variants and references
+  (scored against E3, never judged, never an E0 baseline) and `strip` (regex removed from a product's file name before it
+  is matched to a scene). Evaluations and diversity made with another reference list are refreshed. Tests in
+  `tests/test_weak_report_only.py`.
 - `sit_fuse.weak.run_weak_assign`: an empty scene list no longer fails `index` / `fit` / `evaluate`; the stages warn and
   report `no_scenes`, and the index is rebuilt when it was empty or `scenes_csv` is newer.
 - `sit_fuse.evaluation.point_obs`: point observations (ground networks, in-situ monitors) against probability
