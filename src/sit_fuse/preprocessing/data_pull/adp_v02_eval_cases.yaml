@@ -1,0 +1,25 @@
+# TEMPO-ABI ADP V02 (NOAA STAR reprocessed archive) for the complete smoke evaluation.
+# V02 differs from the earlier ADP rasters, so it has its own folder; never point calibration at it.
+# Gifford has V02 files on 7-10 August 2025 only, and there are none for Oregon in July 2026.
+time_ranges:                                   # last day of each range covers the evening after 00 UTC
+  - {start: "2024-07-17T00:00:00Z", end: "2024-07-24T23:59:59Z"}    # Durkee
+  - {start: "2024-07-25T00:00:00Z", end: "2024-08-02T23:59:59Z"}    # Park
+  - {start: "2024-09-06T00:00:00Z", end: "2024-09-14T23:59:59Z"}    # Line
+  - {start: "2025-01-07T00:00:00Z", end: "2025-01-15T23:59:59Z"}    # LA
+  - {start: "2025-08-07T00:00:00Z", end: "2025-08-11T23:59:59Z"}    # Gifford
+source:
+  granules: [5, 6, 7, 8, 9]                    # scan granules that reach the event boxes
+bbox: {min_lon: -125.45, min_lat: 31.31, max_lon: -101.98, max_lat: 49.01}
+product: smoke
+raster: {resolution_deg: 0.05, footprint_scale: 0.55, fill_value: 255, dtype: float32}
+quality:
+  smoke_confidence: null                       # all confidence levels; "low" keeps ONLY low-confidence smoke
+  dust_confidence: null
+  unobserved: [fill, qc_bad, cloud, snowice]
+  below_confidence: unobserved
+combine: null
+output:
+  outdir: /data/nlahaye/remoteSensing/data_pull/tempo_adp_v02_out
+  keep_nc: false                               # each ~27 MB netCDF is deleted once its raster is written
+overwrite: false                               # existing rasters are skipped before any download
+workers: 6

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import datetime as dt
 import re
 import sys
@@ -17,11 +18,13 @@ import yaml
 from rasterio.transform import from_origin
 
 
-# NOAA STAR research archive (request-only since 2026; returns 403 without
-# access). Override with source.base_url, or use source.mode: local.
-BASE_URL = "https://www.star.nesdis.noaa.gov/pub/smcd/TEMPO_latest/ADP/"
+# NOAA STAR reprocessed archive (V02, daily folders). It replaces TEMPO_latest/ADP, which returns 404.
+# V02 differs materially from the ADP files pulled earlier: write it to its own output.outdir and do not
+# mix the two versions in one reference set. Override with source.base_url, or use source.mode: local.
+BASE_URL = "https://www.star.nesdis.noaa.gov/pub/smcd/TEMPO_REPROCESSED/ADP/"
 
 
+GRANULE_RE = re.compile(r"_S\d{3}G(\d{2})\.nc$")
 FILENAME_RE = re.compile(
     r"(?P<name>TEMPO-ABI_ADP_L2_[^_]+_(?P<ts>\d{8}T\d{6})Z_[^\"'<> ]+\.nc)"
 )
@@ -51,6 +54,10 @@ def load_config(path: Path) -> dict:
 
 
 def validate_config(cfg: dict) -> dict:
+    cfg = dict(cfg)
+    ranges = cfg.get("time_ranges")             # optional list of {start, end}; replaces time_range
+    if ranges:
+        cfg["time_range"] = ranges[0]
     required = ["time_range", "bbox", "raster", "output", "product"]
     for key in required:
         if key not in cfg:
@@ -61,6 +68,9 @@ def validate_config(cfg: dict) -> dict:
     end = parse_datetime_utc(tr["end"])
     if end < start:
         raise ValueError("time_range.end must be >= time_range.start")
+    periods = [(parse_datetime_utc(x["start"]), parse_datetime_utc(x["end"])) for x in (ranges or [tr])]
+    if any(b < a for a, b in periods):
+        raise ValueError("time_ranges: every end must be >= its start")
 
     bb = cfg["bbox"]
     bbox = (
@@ -154,6 +164,9 @@ def validate_config(cfg: dict) -> dict:
         "dust_confidence": dust_conf,
         "combine": combine,
         "overwrite": bool(cfg.get("overwrite", False)),
+        "periods": periods,
+        "granules": {int(g) for g in (source.get("granules") or [])},
+        "workers": max(1, int(cfg.get("workers", 1))),
         "source_mode": mode,
         "base_url": str(source.get("base_url", BASE_URL)),
         "local_dirs": local_dirs,
@@ -212,7 +225,13 @@ def filter_files_in_time_range(start: dt.datetime, end: dt.datetime,
                                base_url: str = BASE_URL) -> list[tuple[dt.datetime, str]]:
     files = []
     for day in daterange(start, end):
-        daily = list_daily_files(day, base_url)
+        try:
+            daily = list_daily_files(day, base_url)
+        except requests.RequestException as e:
+            print(f"[warn] {day}: listing failed ({e}); day left out")
+            continue
+        if not daily:
+            print(f"[warn] {day}: no ADP granules in {base_url}")
         for ts, url in daily:
             if start.date() <= ts.date() <= end.date():
                 files.append((ts, url))
@@ -548,6 +567,10 @@ def write_geotiff(arr: np.ndarray, bbox: tuple[float, float, float, float], reso
     return out_path
 
 
+def raster_path(cfg: dict, timestamp: dt.datetime) -> Path:
+    return cfg["outdir"] / "rasters" / f"{cfg['product']}_{timestamp:%Y%m%dT%H%M%SZ}.tif"
+
+
 def process_one_file(
     nc_path: Path,
     cfg: dict,
@@ -606,9 +629,34 @@ def process_one_file(
 
     print("HERE rasterized")
 
-    out_name = f"{cfg['product']}_{timestamp:%Y%m%dT%H%M%SZ}.tif"
-    out_path = cfg["outdir"] / "rasters" / out_name
-    return write_geotiff(raster, cfg["bbox"], cfg["resolution_deg"], out_path, cfg["dtype"], cfg["nodata"])
+    out_path = raster_path(cfg, timestamp)
+    tmp = out_path.with_name(out_path.stem + ".part.tif")
+    write_geotiff(raster, cfg["bbox"], cfg["resolution_deg"], tmp, cfg["dtype"], cfg["nodata"])
+    with rasterio.open(tmp, "r+") as dst:
+        dst.update_tags(adp_granule=nc_path.name, smoke_confidence=str(cfg["smoke_confidence"] or "all"))
+    tmp.replace(out_path)
+    return out_path
+
+
+def run_one(ts: dt.datetime, url, cfg: dict, local: bool) -> tuple[str, Path | None]:
+    """(status, raster) of one granule; an existing raster is kept without downloading its netCDF."""
+    out = raster_path(cfg, ts)
+    if not cfg["overwrite"] and out.exists() and out.stat().st_size > 0:
+        return "kept", out
+    try:
+        if local:
+            nc = Path(url)
+        else:
+            nc = cfg["outdir"] / "raw_nc" / f"{ts:%Y%m%d}" / Path(url).name
+            download_file(url, nc, overwrite=cfg["overwrite"])
+        out = process_one_file(nc, cfg, ts)
+        if not local and not cfg["keep_nc"] and nc.exists():
+            nc.unlink()
+        print(f"[ok] processed {ts} -> {out}")
+        return "written", out
+    except Exception as e:  # noqa: BLE001
+        print(f"[err] {ts} {url} -> {e}")
+        return "failed", None
 
 
 def combine_rasters(paths: list[Path], out_path: Path, method: str, nodata: float = 255.0):
@@ -649,6 +697,7 @@ def main():
                              "<outdir>/raw_nc); no listing or downloads")
     parser.add_argument("--nc-dir", type=Path, action="append", default=None,
                         help="local netCDF directory (repeatable; replaces source.local_dirs)")
+    parser.add_argument("--dry-run", action="store_true", help="list what would be pulled and stop")
     args = parser.parse_args()
 
     cfg_raw = load_config(args.config)
@@ -660,36 +709,34 @@ def main():
 
     local = cfg["source_mode"] == "local"
     if local:
-        files = list_local_files(cfg["local_dirs"], cfg["start"], cfg["end"])
+        files = [f for a, b in cfg["periods"] for f in list_local_files(cfg["local_dirs"], a, b)]
         print(f"[local] {len(files)} ADP netCDFs in {', '.join(map(str, cfg['local_dirs']))}")
         if not cfg["keep_nc"]:
             print("[local] output.keep_nc=false ignored: local netCDFs are never deleted")
     else:
-        files = filter_files_in_time_range(cfg["start"], cfg["end"], cfg["base_url"])
+        files = [f for a, b in cfg["periods"] for f in filter_files_in_time_range(a, b, cfg["base_url"])]
+    if cfg["granules"]:
+        keep = lambda u: (m := GRANULE_RE.search(str(u))) and int(m.group(1)) in cfg["granules"]  # noqa: E731
+        files = [f for f in files if keep(f[1])]
+    files = sorted({str(u): (t, u) for t, u in files}.values(), key=lambda x: x[0])
     if not files:
         print("No files found in requested time range.")
         sys.exit(0)
 
-    raster_paths = []
+    have = sum(raster_path(cfg, t).exists() for t, _ in files)
+    print(f"{len(files)} granules, {have} already rasterized"
+          + (" (overwrite: true, all are redone)" if cfg["overwrite"] else ""), flush=True)
+    if args.dry_run:
+        return
 
-    for ts, url in files:
-        try:
-            if local:
-                local_nc = Path(url)
-            else:
-                local_nc = cfg["outdir"] / "raw_nc" / f"{ts:%Y%m%d}" / Path(url).name
-                download_file(url, local_nc, overwrite=cfg["overwrite"])
-            out_raster = process_one_file(local_nc, cfg, ts)
-            raster_paths.append(out_raster)
-            print(f"[ok] processed {ts} -> {out_raster}")
-
-            if not local and not cfg["keep_nc"] and local_nc.exists():
-                local_nc.unlink()
-
-        except Exception as e:
-            print(f"[err] {ts} {url} -> {e}")
-
-    print(f"\nProcessed {len(raster_paths)} granules.")
+    if cfg["workers"] > 1:
+        with cf.ProcessPoolExecutor(cfg["workers"]) as ex:
+            results = list(ex.map(run_one, *zip(*[(t, u, cfg, local) for t, u in files])))
+    else:
+        results = [run_one(t, u, cfg, local) for t, u in files]
+    raster_paths = [p for _, p in results if p]
+    n = {k: sum(r[0] == k for r in results) for k in ("written", "kept", "failed")}
+    print(f"\nADP granules: {n['written']} written, {n['kept']} kept, {n['failed']} failed.")
 
     if cfg["combine"] and raster_paths:
         combined = (
@@ -703,4 +750,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
