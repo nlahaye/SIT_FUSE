@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - 2026-12-17
 ### Fixed
+- `train/simple_classifiers_uq.py` (`split.mode: matchup`): a `split_group` with rows in several partitions (e.g. a
+  held-out event on a training day, both grouped by date) is split per partition (`<group>|holdout`, `|dev`,
+  `|calibration`) with a warning, instead of stopping training with "Groups (split_group) in both development and
+  holdout". `split.mixed_groups: error` keeps the old behaviour. Tests in `tests/test_split_mixed_groups.py`.
 - `train/plan_uq_jobs.py`: per-stage `resources` above the launcher pool (`launcher.cpus`) are lowered to it, with a
   note on stderr. A nested plan with `train: 16` inside an 8-core outer job was rejected before any job ran
   ("needs 16 cpus, pool has 8"). A bare `python` (or other interpreter name) that is not on PATH is
@@ -22,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `inference/generate_output.py`: a scene with no valid samples (e.g. AirMSPI over open ocean with a channel all fill) is skipped with a warning instead of stopping inference with `AttributeError: 'NoneType' object has no attribute 'shape'`; the other scenes are still written and `make_full_geo` counts it as no_output.
 
 ### Added
+- `encoder_type: eofm`: Prithvi-EO-2.0 and DOFA encoders, frozen or with LoRA, in the deep-cluster pipeline
+  (`models/encoders/eofm_encoder.py`, `models/deep_cluster/eofm_dc.py`). Reads the official checkpoints without extra
+  dependencies. Based on the Prithvi / SIT-FUSE work of Ruoyan Gong (https://github.com/ryG02/Prithvi_SIT-FUSE).
 - `weak.run_weak_assign`: per-reference `cluster_weight_cap` (dense fine teachers), `report_only` variants and references
   (scored against E3, never judged, never an E0 baseline) and `strip` (regex removed from a product's file name before it
   is matched to a scene). Evaluations and diversity made with another reference list are refreshed. Tests in

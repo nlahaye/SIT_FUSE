@@ -247,6 +247,23 @@ def group_column(table, cfg):
     return "split_group" if "split_group" in table.columns and table["split_group"].astype(str).ne("").all() else "date"
 
 
+def _separate_mixed_groups(df, G, how="separate"):
+    """split.mode=matchup: the generator's classifier_split is authoritative. A group (G) whose rows sit in more than
+    one partition (e.g. a held-out event on a training day, both grouped by date) becomes one group per partition
+    (G|holdout, G|dev, G|calibration), in place, with a warning. split.mixed_groups: error keeps the old hard failure."""
+    if G == "date" or G not in df.columns or str(how).lower() == "error":
+        return []
+    n = df["classifier_split"].astype(str).groupby(df[G]).nunique()
+    mixed = sorted(map(str, n[n > 1].index))
+    if mixed:
+        m = df[G].astype(str).isin(mixed)
+        df.loc[m, G] = df.loc[m, G].astype(str) + "|" + df.loc[m, "classifier_split"].astype(str)
+        LOG.warning(
+            "%d %s group(s) span several partitions (e.g. %s); split per partition as the matchup generator "
+            "assigned them. Rows of one group in different partitions may share a day.", len(mixed), G, mixed[:5])
+    return mixed
+
+
 def split_holdout(df, cfg, G="date"):
     """
     Returns (development rows, holdout rows, calibration groups).
@@ -267,6 +284,7 @@ def split_holdout(df, cfg, G="date"):
     if mode == "matchup":
         if "classifier_split" not in df.columns or df["classifier_split"].eq("").all():
             raise ValueError("split.mode=matchup needs classifier_split from the matchup generator.")
+        _separate_mixed_groups(df, G, sc.get("mixed_groups", "separate"))
         ho = df[df["classifier_split"] == "holdout"].copy()
         dev = df[df["classifier_split"].isin(["dev", "calibration"])].copy()
         cal = set(df.loc[df["classifier_split"] == "calibration", G])
