@@ -61,6 +61,23 @@ DEFAULT_CPUS = {"features": 1, "features_merge": 1, "train": 2, "infer": 1, "inf
                 "joint_visuals": 1}
 
 
+def pool_cpus(spec):
+    """Cores the launcher pool will have for launcher.cpus (as local_launcher resolves it), or None if unknown."""
+    if isinstance(spec, bool):
+        return None
+    if isinstance(spec, int) and spec > 0 or isinstance(spec, str) and spec.strip().isdigit():
+        return int(spec)
+    try:
+        from local_launcher.cpus import available_cpus, resolve_num_threads
+    except ImportError:
+        try:
+            from sit_fuse.local_launcher import available_cpus, resolve_num_threads
+        except ImportError:
+            n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            return n if spec in (None, "auto") else None
+    return resolve_num_threads(spec, available_cpus()) or available_cpus()
+
+
 def _read(path):
     with open(path) as f:
         return yaml.safe_load(f) or {}
@@ -277,11 +294,20 @@ def build_plan(cfg, base_dir, resume=None):
     if bad:
         raise ValueError(f"unknown stages {sorted(bad)}; choose from {STAGES}")
     res = dict(DEFAULT_CPUS, **(cfg.get("resources") or {}))
-    train_workers = int(res.pop("train_workers", res["train"]))
     shards = dict({"features": 1, "inference": 1, "fusion": 1}, **(cfg.get("shards") or {}))
     launcher = dict(cfg.get("launcher") or {})
     state = ab(launcher.setdefault("state_dir", "launch_state_uq"))
     launcher["state_dir"] = state
+    # no job may ask for more cores than the pool has (the launcher rejects the whole plan before anything runs, e.g.
+    # train: 16 inside an outer job pinned to 8 cores); resources above the pool size are lowered to it
+    cap = pool_cpus(launcher.get("cpus", "auto"))
+    if cap:
+        low = {k: v for k, v in res.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > cap}
+        if low:
+            print(f"resources lowered to the launcher pool ({cap} cpus): "
+                  + ", ".join(f"{k} {v} -> {cap}" for k, v in sorted(low.items())), file=sys.stderr)
+            res.update({k: cap for k in low})
+    train_workers = int(res.pop("train_workers", res["train"]))
     train_dir = ab(cfg.get("train_dir") or Path(__file__).resolve().parent)
     py = cfg.get("python", sys.executable)
     q = shlex.quote
@@ -348,6 +374,7 @@ def build_plan(cfg, base_dir, resume=None):
         if stage not in stages or not cases:
             return
         cpus = int(cpus or res[name])
+        cpus = min(cpus, cap) if cap else cpus
         J.append(dict(name=name, cmd=command.replace("{cpus}", str(cpus)), cases=cases, cpus=cpus,
                       id_keys=list(id_keys), after=list(after), **kw))
 

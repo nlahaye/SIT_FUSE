@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - 2026-12-17
 ### Fixed
+- `train/plan_uq_jobs.py`: per-stage `resources` above the launcher pool (`launcher.cpus`) are lowered to it, with a
+  note on stderr. A nested plan with `train: 16` inside an 8-core outer job was rejected before any job ran
+  ("needs 16 cpus, pool has 8"). Tests in `tests/test_plan_uq_pool_cap.py`.
 - `evaluation.reference_eval.paired_difference`: `fallback_group_col` / `min_groups`. With fewer than `min_groups` groups
   (e.g. one held-out day) the bootstrap resamples the finer unit (scene) instead; returns `group_level`, `n_pos`, `n_neg`.
 - `weak.run_weak_assign` evaluate: the size-bin teacher is the first teacher of the variant that has a pair for the
