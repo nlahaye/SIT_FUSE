@@ -28,10 +28,15 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import logging
 import os
+import pickle
+import shutil
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -171,6 +176,71 @@ def strata(df, cols, spec, _all=True):
             yield layer, "missing", np.isnan(v)
 
 
+_BOOT = {}                    # per-stratum arrays shared by the bootstrap threads
+
+
+def bootstrap_metrics(p, y, w0, pred, g, D):
+    """BOOT_METRICS of binary_metrics for every block-count draw in D (draws x blocks): p is sorted once, the additive
+    metrics come from per-block sums, and roc_auc / pr_auc only need the cumulative weight at the positives' ties."""
+    nd, G = D.shape
+    o = {k: np.full(nd, np.nan) for k in BOOT_METRICS}
+    p = np.clip(np.asarray(p, float), 1e-7, 1 - 1e-7)
+    y, w0, pos = np.asarray(y, int), np.asarray(w0, float), np.asarray(pred) >= 1
+
+    def per_draw(v):
+        return D @ np.bincount(g, weights=v, minlength=G)
+
+    W, n, npos = per_draw(w0), per_draw((w0 > 0).astype(float)), per_draw(((w0 > 0) & (y == 1)).astype(float))
+    ok = W > 0
+    o["brier"][ok] = per_draw(w0 * (p - y) ** 2)[ok] / W[ok]
+    tp, un = per_draw(w0 * ((y == 1) & pos)), per_draw(w0 * ((y == 1) | pos))
+    hit = ok & (un > 0)
+    o["iou"][hit] = tp[hit] / un[hit]
+
+    order = np.argsort(p)
+    p, y, w0, g = p[order], y[order], w0[order], g[order]
+    ip = np.flatnonzero(y == 1)
+    pu, inv = np.unique(p[ip], return_inverse=True)
+    lo, hi = np.searchsorted(p, pu, "left"), np.searchsorted(p, pu, "right")
+    for i in np.flatnonzero(ok):
+        w = w0 * D[i].astype(float)[g]
+        cw = np.concatenate([[0.0], np.cumsum(w)])
+        tot = cw[-1]
+        if 0 < npos[i] < n[i]:
+            dp = np.bincount(inv, weights=w[ip], minlength=pu.size)          # positive weight per distinct p
+            cp = np.concatenate([[0.0], np.cumsum(dp)])
+            neg_below, neg_tie = cw[lo] - cp[:-1], (cw[hi] - cw[lo]) - dp
+            o["roc_auc"][i] = (dp * (neg_below + 0.5 * neg_tie)).sum() / (cp[-1] * (tot - cp[-1]))
+            above = tot - cw[lo]
+            m = dp > 0
+            o["pr_auc"][i] = (dp[m] * (cp[-1] - cp[:-1][m]) / above[m]).sum() / cp[-1]
+        if n[i] > 15:                                                        # reliability_table's equal-weight bins
+            e = np.searchsorted(cw[1:], np.linspace(0, tot, 16)[1:-1])
+            e = np.concatenate([[0], e, [p.size]])
+            cwp = np.concatenate([[0.0], np.cumsum(w * p)])
+            cwy = np.concatenate([[0.0], np.cumsum(w[ip])])[np.searchsorted(ip, e)]
+            o["ece"][i] = np.abs(np.diff(cwp[e]) - np.diff(cwy)).sum() / tot
+    return o
+
+
+def _arm_metrics(arm):
+    B = _BOOT
+    m = B["m"]
+    p, pred, ent = (B["df"][f"{c}__{arm}"].to_numpy()[m] for c in ("p", "pred", "entropy"))
+    y, w = B["y"][m], B["w"][m]
+    return (binary_metrics(p, y, w, pred, ent),
+            bootstrap_metrics(p, y, w, pred, B["groups"][m], B["draws"]) if B["draws"] is not None else {})
+
+
+def _run_arms(arms, workers):
+    """_arm_metrics per arm, in threads: numpy releases the GIL in the sorts / sums, the arrays are shared, and there
+    is no fork (a fork after BLAS / OpenMP threads have started in this process can deadlock the children)."""
+    if workers <= 1:
+        return [_arm_metrics(arm) for arm in arms]
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(_arm_metrics, arms))
+
+
 def cmd_stratify(a):
     samples = _arm_specs(a.sample)
     df, cols = joined(a.layers, samples, a.reference)
@@ -183,22 +253,32 @@ def cmd_stratify(a):
     draws = [np.bincount(rng.integers(0, G, G), minlength=G) for _ in range(a.bootstrap)]
     rows = []
     y, w0 = df["y"].to_numpy(), df["w"].to_numpy(float)
+    workers = min(max(int(os.environ.get("STRATIFY_WORKERS", 4)), 1), len(samples))
+    _BOOT.update(df=df, y=y, w=w0, groups=groups,
+                 draws=np.stack(draws) if a.bootstrap and a.baseline in samples else None)
+    parts = Path(a.out) / "_partial"                                          # finished strata, reused after a restart
+    parts.mkdir(parents=True, exist_ok=True)
+    src = [Path(a.layers) / "layers.parquet", *map(Path, samples.values())]
+    key = json.dumps([[str(f), f.stat().st_mtime_ns, f.stat().st_size] for f in src]
+                     + [list(samples), a.baseline, a.reference, a.splits, a.bootstrap, a.block_hours, a.tile_deg,
+                        a.seed, spec], default=str)
+    LOG.info("stratify: %d pixels, %d scenes, %d blocks, %d threads", len(df), df.pair_id.nunique(), G, workers)
     for layer, label, m in strata(df, cols, spec):
         if m.sum() < a.min_n:
             continue
-        res = {}
-        for arm in samples:
-            res[arm] = binary_metrics(df[f"p__{arm}"].to_numpy()[m], y[m], w0[m], df[f"pred__{arm}"].to_numpy()[m],
-                                      df[f"entropy__{arm}"].to_numpy()[m])
-        boots = {arm: {k: [] for k in BOOT_METRICS} for arm in samples}
-        if a.bootstrap and a.baseline in samples:
-            g = groups[m]
-            for d in draws:
-                wb = w0[m] * d[g]
-                for arm in samples:
-                    o = binary_metrics(df[f"p__{arm}"].to_numpy()[m], y[m], wb, df[f"pred__{arm}"].to_numpy()[m], None)
-                    for k in BOOT_METRICS:
-                        boots[arm][k].append(o.get(k, np.nan))
+        t0 = time.time()
+        part = parts / (hashlib.md5(f"{key}|{layer}|{label}|{m.sum()}".encode()).hexdigest() + ".pkl")
+        if part.exists():
+            got = pickle.loads(part.read_bytes())
+        else:
+            _BOOT["m"] = m
+            got = _run_arms(list(samples), workers if m.sum() > 20000 else 1)
+            tmp = part.with_suffix(".tmp")
+            tmp.write_bytes(pickle.dumps(got))
+            os.replace(tmp, part)
+        res = {arm: x[0] for arm, x in zip(samples, got)}
+        boots = {arm: x[1] for arm, x in zip(samples, got)}
+        LOG.info("stratum %s / %s: %d pixels, %.0f s", layer, label, m.sum(), time.time() - t0)
         for arm, o in res.items():
             for k, v in o.items():
                 if k in ("n", "n_pos"):
@@ -208,7 +288,7 @@ def cmd_stratify(a):
                      "metric": k, "value": v}
                 if a.baseline in res and arm != a.baseline and k in res[a.baseline]:
                     r["diff_vs_baseline"] = v - res[a.baseline][k]
-                    if k in BOOT_METRICS and boots[arm][k]:
+                    if k in BOOT_METRICS and k in boots[arm]:
                         dd = np.asarray(boots[arm][k]) - np.asarray(boots[a.baseline][k])
                         dd = dd[np.isfinite(dd)]
                         if dd.size:
@@ -225,6 +305,7 @@ def cmd_stratify(a):
                    "split_groups": sorted(df.split_group.astype(str).unique()), "arms": list(samples),
                    "baseline": a.baseline, "bootstrap": a.bootstrap, "block_hours": a.block_hours,
                    "tile_deg": a.tile_deg}, fh, indent=1)
+    shutil.rmtree(parts, ignore_errors=True)
     LOG.info("stratify: %d rows, %d blocks -> %s", len(df), G, out)
 
 

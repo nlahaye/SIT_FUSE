@@ -264,7 +264,14 @@ class Heir_DC(pl.LightningModule):
             for b, batch in enumerate(tqdm(_batches(), total=n_batches)):
                 dat_dev = torch.as_tensor(batch).to(device=device, non_blocking=True, dtype=torch.float32)
 
-                lab = self.pretrained_model.forward(dat_dev)
+                try:
+                    lab = self.pretrained_model.forward(dat_dev)
+                except RuntimeError as err:    # this runs before get_strategy()'s cuDNN check
+                    if "cudnn" not in str(err).lower() or not torch.backends.cudnn.enabled:
+                        raise
+                    torch.backends.cudnn.enabled = False
+                    print("generate_label_set: cuDNN failed; using native CUDA convolutions", flush=True)
+                    lab = self.pretrained_model.forward(dat_dev)
                 if lab.ndim > 2: #or B,C,H,W
                     lab = lab.flatten(start_dim=2).permute(0,2,1).flatten(start_dim=0, end_dim=1)
                 lab = torch.argmax(lab, axis = 1).detach().cpu().numpy().astype(np.int64)

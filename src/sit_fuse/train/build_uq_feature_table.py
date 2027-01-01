@@ -224,10 +224,49 @@ def process_scene(cfg: dict, i: int, m: dict) -> dict:
     return res
 
 
-def collect_scenes(cfg: dict, matchups: list, indices=None, n_workers=1, threads=1) -> list:
+def saved_scene(parts: str, cfg: dict, i: int, m: dict) -> dict:
+    """
+    process_scene with its result kept in <parts>/<i>.pkl. A saved result is used only if the config, the matchup, the
+    head-output and reference files and the feature code are unchanged.
+    """
+    import hashlib
+    import json
+    import pickle
+    import sys
+    from sit_fuse.parallel_utils import atomic_write_bytes
+    sig = [i, json.dumps([cfg, m], sort_keys=True, default=str)]
+    for p in (m["head_outputs"], m["truth"]):
+        try:
+            s = Path(str(p)).stat()
+            sig.append([str(p), s.st_size, s.st_mtime_ns])
+        except OSError:
+            sig.append([str(p), None])
+    for f in (scene_feature_frame, sys.modules[scene_feature_frame.__module__].FeatureBuilder):
+        src = sys.modules[f.__module__].__file__
+        sig.append(hashlib.sha1(Path(src).read_bytes()).hexdigest())
+    key = hashlib.sha1(repr(sig).encode()).hexdigest()
+    path = Path(parts) / f"{i:05d}.pkl"
+    try:
+        old = pickle.loads(path.read_bytes())
+        if old["key"] == key:
+            return old["result"]
+    except FileNotFoundError:
+        pass
+    except Exception as e:           # noqa: BLE001  (damaged file: compute the scene again)
+        LOG.warning("%s unreadable (%s); scene computed again.", path, e)
+    res = process_scene(cfg, i, m)
+    if not res.get("skipped"):
+        atomic_write_bytes(path, pickle.dumps({"key": key, "result": res}, protocol=pickle.HIGHEST_PROTOCOL))
+    print(f"scene {i} done", flush=True)
+    return res
+
+
+def collect_scenes(cfg: dict, matchups: list, indices=None, n_workers=1, threads=1, parts=None) -> list:
     """process_scene over matchups[indices] (all by default), serially or in worker processes."""
     from sit_fuse.parallel_utils import cpu_map
     idx = range(len(matchups)) if indices is None else indices
+    if parts:                        # each finished scene is saved; a restarted shard reads it back
+        return cpu_map(saved_scene, [(str(parts), cfg, k + 1, matchups[k]) for k in idx], n_workers, threads)
     return cpu_map(process_scene, [(cfg, k + 1, matchups[k]) for k in idx], n_workers, threads)
 
 
@@ -384,11 +423,14 @@ def main():
     if shard is not None:            # one launcher job: scenes i, i+N, ... -> partial results
         matchups = select_matchups(cfg)
         idx = shard_indices(len(matchups), shard, "stride")
-        res = collect_scenes(cfg, matchups, idx, n_workers, threads)
+        parts = sdir / f"scenes_{shard[0]:04d}_of_{shard[1]:04d}"
+        res = collect_scenes(cfg, matchups, idx, n_workers, threads, parts=parts)
         p = shard_path(sdir, "scenes", shard)
         atomic_write_bytes(p, pickle.dumps({"n_matchups": len(matchups), "results": res},
                                            protocol=pickle.HIGHEST_PROTOCOL))
         LOG.info("Shard %d/%d: %d scenes -> %s", shard[0], shard[1], len(res), p)
+        import shutil
+        shutil.rmtree(parts, ignore_errors=True)      # the shard file holds the same results
     elif a.merge:                    # combine all shards; identical to a serial run
         matchups = select_matchups(cfg)
         n = a.n_shards or infer_n_shards(sdir, "scenes")
