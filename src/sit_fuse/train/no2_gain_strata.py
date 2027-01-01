@@ -8,13 +8,19 @@ the published areas). Strata:
 
   all, land, water            sf_uq_utils.water_mask on the NO2 grid (ocean and lakes)
   viirs_*, adp_*              smoke / clear / not observed in the reference raster closest to the TEMPO observation
-  *_smoke_land, *_smoke_water confirmed smoke split by surface
+  urban, rural                land cells with at least --urban-fraction of their area in a 2020 Census urban area /
+                              other US land; land_outside_us is the rest of the land (no Census data there)
+  morning, midday, afternoon  local mean solar time (UTC + longitude / 15) before 10, 10 to 14, from 14; lst_HH by hour
+  *_smoke_land, *_smoke_water, *_smoke_urban, *_smoke_rural   confirmed smoke split by surface
+  adp_smoke_morning, ...      ADP smoke by time of day (not VIIRS: its daytime overpasses are all near midday)
   confirmed_any, confirmed_both   smoke in VIIRS or ADP / in both
   near_fire, far_fire         within fire.buffer_km of the fire products as they are on disk now, so after
                               export_geo_products.py --water-mask the false fires over water no longer count
   near_fire_published         the near_fire band stored in the NO2 raster (fire products of the original run)
   smoke_p_*, fused_smoke      fused smoke probability bins and, with --smoke-threshold, mask (partly by
                               construction: the screen uses them)
+  near_fire_*, far_fire_*, fused_smoke_*   those strata split by surface and by time of day
+  urban_morning, ...          urban and rural by time of day
   no2_*                       tropospheric NO2 column bins, molecules cm-2
 
 VIIRS is the independent check but sees only scans near an overpass. ADP comes from TEMPO itself and the fused smoke was
@@ -45,7 +51,9 @@ LOG = logging.getLogger("no2-strata")
 P_BINS = [0, 0.15, 0.3, 0.5, 0.7, 1.0001]
 NO2_BINS = [-np.inf, 2e15, 5e15, 1e16, np.inf]
 NO2_NAMES = ["no2_below_2e15", "no2_2e15_5e15", "no2_5e15_1e16", "no2_above_1e16"]
+PERIODS = {"morning": (-np.inf, 10), "midday": (10, 14), "afternoon": (14, np.inf)}   # local mean solar hours
 _REF: dict = {}
+_URBAN: dict = {}
 
 
 def reference(name, pattern):
@@ -77,6 +85,41 @@ def mosaic(ref, grid, t0, t1, centre=None):
     return out, used
 
 
+def urban_rural(prof, wet, min_fraction):
+    """{urban, rural, land_outside_us} masks on the grid (cached per process); {} when the Census files are missing."""
+    from rasterio.features import rasterize
+    from rasterio.transform import array_bounds
+    from rasterio.warp import transform_bounds
+    from uq_viz.data import load_basemap
+    H, W, tr, k = prof["height"], prof["width"], prof["transform"], 8
+    key = (str(prof["crs"]), tuple(tr)[:6], H, W, min_fraction)
+    if key not in _URBAN:
+        w, s, e, n = transform_bounds(prof["crs"], "EPSG:4326", *array_bounds(H, W, tr))
+        G = load_basemap(Path("~/.cache/sit_fuse/natural_earth").expanduser(), (w, e, s, n), ("us_urban", "us_nation"))
+        share = {}
+        for m, g in G.items():
+            g = [(x, 1) for x in g.to_crs(prof["crs"]).geometry if x is not None and not x.is_empty]
+            b = rasterize(g, (H * k, W * k), transform=tr * tr.scale(1 / k, 1 / k), dtype="uint8") if g \
+                else np.zeros((H * k, W * k), np.uint8)
+            share[m] = b.reshape(H, k, W, k).mean((1, 3))
+        if len(share) < 2:
+            _URBAN[key] = {}
+        else:
+            urban, us = ~wet & (share["us_urban"] >= min_fraction), share["us_nation"] > 0   # the outline is generalized
+            _URBAN[key] = {"urban": urban, "rural": ~wet & us & ~urban, "land_outside_us": ~wet & ~us & ~urban}
+    return _URBAN[key]
+
+
+def solar_hour(prof, t):
+    """Local mean solar time in hours (0 to 24) of every cell at UTC time t."""
+    from rasterio.warp import transform
+    c, r = np.meshgrid(np.arange(prof["width"]) + 0.5, np.arange(prof["height"]) + 0.5)
+    x, y = prof["transform"] * (c, r)
+    if not prof["crs"].is_geographic:
+        x = np.reshape(transform(prof["crs"], "EPSG:4326", x.ravel(), y.ravel())[0], c.shape)
+    return (t.hour + t.minute / 60 + t.second / 3600 + x / 15) % 24
+
+
 def scan_rows(cfg, a, case, path):
     with rasterio.open(path) as s:
         d = list(s.descriptions)
@@ -103,22 +146,34 @@ def scan_rows(cfg, a, case, path):
     tc = pd.Series(granules).median() if granules else t0 + (t1 - t0) / 2
     w = pd.Timedelta(minutes=a.viirs_minutes)
     viirs, over = mosaic(reference("viirs", a.viirs), grid, tc - w, tc + w, tc)
-    S = {"all": obs, "land": ~wet, "water": wet}
+    town = urban_rural(prof, wet, a.urban_fraction)
+    surf = {"land": ~wet, "water": wet, **{k: m for k, m in town.items() if k != "land_outside_us"}}
+    lst = solar_hour(prof, tc)
+    when = {k: (lst >= lo) & (lst < hi) for k, (lo, hi) in PERIODS.items()}
+    cross = lambda name, m, by: {f"{name}_{k}": m & x for k, x in by.items()}  # noqa: E731
+    S = {"all": obs, **surf, **{k: m for k, m in town.items() if k not in surf}, **when}
+    S.update({f"lst_{h:02d}": np.floor(lst) == h for h in range(24)})
+    for k in ("urban", "rural"):
+        if k in surf:
+            S.update(cross(k, surf[k], when))
     for n, r in (("viirs", viirs), ("adp", adp)):
         S.update({f"{n}_smoke": r == 1, f"{n}_clear": r == 0, f"{n}_not_observed": np.isnan(r),
-                  f"{n}_smoke_land": (r == 1) & ~wet, f"{n}_smoke_water": (r == 1) & wet,
-                  f"{n}_clear_land": (r == 0) & ~wet, f"{n}_clear_water": (r == 0) & wet})
+                  **cross(f"{n}_smoke", r == 1, surf), **cross(f"{n}_clear", r == 0, surf)})
+    S.update({**cross("adp_smoke", adp == 1, when), **cross("adp_clear", adp == 0, when)})
     S["confirmed_any"], S["confirmed_both"] = (viirs == 1) | (adp == 1), (viirs == 1) & (adp == 1)
     fc = cfg.get("fire") or {}
     F = fire_layers(fire_index(cfg), t0, t1, prof, fc) if fc.get("sources") and fc.get("enabled", True) else None
     if F:
         near, far = F["near_fire"] == 1, F["near_fire"] == 0
-        S.update({"near_fire": near, "far_fire": far, "near_fire_land": near & ~wet, "near_fire_water": near & wet})
+        S.update({"near_fire": near, "far_fire": far})
+        for k, m in (("near_fire", near), ("far_fire", far)):
+            S.update({**cross(k, m, surf), **cross(k, m, when)})
         for n, r in (("viirs", viirs), ("adp", adp)):
             S[f"near_fire_{n}_smoke"] = near & (r == 1)
     S["near_fire_published"] = pub == 1
     if a.smoke_threshold is not None:
-        S["fused_smoke"] = p >= a.smoke_threshold
+        sm = p >= a.smoke_threshold
+        S.update({"fused_smoke": sm, **cross("fused_smoke", sm, surf), **cross("fused_smoke", sm, when)})
     S.update({f"smoke_p_{lo:g}_{min(hi, 1):g}": (p >= lo) & (p < hi) for lo, hi in zip(P_BINS[:-1], P_BINS[1:])})
     S.update({n: (vcd >= lo) & (vcd < hi) for n, lo, hi in zip(NO2_NAMES, NO2_BINS[:-1], NO2_BINS[1:])})
     A = lambda m: float(area[m].sum())  # noqa: E731
@@ -165,15 +220,15 @@ def summarize(df, B, min_days):
     W = df.pivot_table(index=["case", "day"], columns="stratum", values="recovered_km2", aggfunc="sum").fillna(0)
     for case, g in W.groupby(level="case"):
         for ref in ("viirs", "adp"):
-            for dom, yes in (("all", f"{ref}_smoke"), ("land", f"{ref}_smoke_land"), ("water", f"{ref}_smoke_water")):
-                no = f"{ref}_clear" if dom == "all" else f"{ref}_clear_{dom}"
+            for dom in ("all", "land", "water", "urban", "rural", *PERIODS):
+                yes, no = (f"{ref}_{k}" + ("" if dom == "all" else f"_{dom}") for k in ("smoke", "clear"))
                 if yes not in g or no not in g:
                     continue
                 D = g[[yes, no]].values
                 D = D[D.sum(1) > 0]
                 if len(D):
                     e = ci(D, lambda s: div(s[:, 0], s.sum(1)), B, np.random.default_rng(0), min_days)
-                    conf.append({"case": case, "reference": ref, "surface": dom, "n_days": len(D),
+                    conf.append({"case": case, "reference": ref, "subset": dom, "n_days": len(D),
                                  "recovered_and_observed_km2": round(D.sum()),
                                  "recovered_total_km2": round(g["all" if dom == "all" else dom].sum()),
                                  "confirmed_pct": e[0], "confirmed_pct_lo": e[1], "confirmed_pct_hi": e[2]})
@@ -182,11 +237,12 @@ def summarize(df, B, min_days):
 
 def markdown(s, c):
     f = lambda r, k: f"{r[k]:.0f}%" + (f" ({r[k + '_lo']:.0f} to {r[k + '_hi']:.0f})" if np.isfinite(r[k + "_lo"]) else "")  # noqa: E731
-    L = ["| Case | Stratum | Days | Standard | Smoke-aware | Relative gain | Of cloud-screened |", "|---|---|---|---|---|---|---|"]
-    L += [f"| {r['case']} | {r['stratum']} | {r['n_days']} | {r['standard_pct']:.0f}% | {r['smoke_aware_pct']:.0f}% | "
+    L = ["| Case | Stratum | Days | Observed (km2) | Standard | Smoke-aware | Relative gain | "
+         "Of cloud-screened |", "|---|---|---|---|---|---|---|---|"]
+    L += [f"| {r['case']} | {r['stratum']} | {r['n_days']} | {r['observed_km2']:,.0f} | {r['standard_pct']:.0f}% | {r['smoke_aware_pct']:.0f}% | "
           f"{f(r, 'relative_gain_pct')} | {f(r, 'of_cloud_screened_pct')} |" for r in s.to_dict("records")]
-    L += ["", "| Case | Reference | Surface | Days | Recovered area observed (km2) | Called smoke |", "|---|---|---|---|---|---|"]
-    L += [f"| {r['case']} | {r['reference']} | {r['surface']} | {r['n_days']} | {r['recovered_and_observed_km2']:,} | "
+    L += ["", "| Case | Reference | Subset | Days | Recovered area observed (km2) | Called smoke |", "|---|---|---|---|---|---|"]
+    L += [f"| {r['case']} | {r['reference']} | {r['subset']} | {r['n_days']} | {r['recovered_and_observed_km2']:,} | "
           f"{f(r, 'confirmed_pct')} |" for r in c.to_dict("records")]
     return "\n".join(L) + "\n"
 
@@ -201,6 +257,7 @@ def main(argv=None):
     ap.add_argument("--viirs-minutes", type=float, default=30)
     ap.add_argument("--ecf-threshold", type=float, default=0.2, help="effective cloud fraction limit of the screen")
     ap.add_argument("--water-mask", type=float, default=0.5, help="water share that makes a cell water")
+    ap.add_argument("--urban-fraction", type=float, default=0.5, help="urban-area share that makes a land cell urban")
     ap.add_argument("--smoke-threshold", type=float, default=None, help="also report inside the fused smoke mask")
     ap.add_argument("--utc-offset", type=float, default=-8, help="hours added to UTC for the bootstrap day")
     ap.add_argument("--bootstrap", type=int, default=2000)
@@ -222,7 +279,9 @@ def main(argv=None):
         if getattr(a, n) and reference(n, getattr(a, n)) is None:
             LOG.warning("%s: no rasters match %s", n, getattr(a, n))
     with rasterio.open(todo[0][3]) as s:          # fetch the polygons once, before the workers start
-        U.water_mask({"crs": s.crs, "transform": s.transform, "height": s.height, "width": s.width}, {})
+        prof = {"crs": s.crs, "transform": s.transform, "height": s.height, "width": s.width}
+        if not urban_rural(prof, U.water_mask(prof, {"min_water_fraction": a.water_mask}), a.urban_fraction):
+            LOG.warning("Census urban areas unavailable: urban and rural strata are left out")
     LOG.info("%d scans", len(todo))
     df = pd.DataFrame([r for x in cpu_map(job, todo, a.n, 1) for r in x])
     if df.empty:

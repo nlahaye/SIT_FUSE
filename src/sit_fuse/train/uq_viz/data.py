@@ -506,6 +506,9 @@ NE_LAYERS = {
     "land_10m": "https://naciscdn.org/naturalearth/10m/physical/ne_10m_land.zip",
     "lakes_10m": "https://naciscdn.org/naturalearth/10m/physical/ne_10m_lakes.zip",
     "lakes_na_10m": "https://naciscdn.org/naturalearth/10m/physical/ne_10m_lakes_north_america.zip",
+    # urban/rural strata (no2_gain_strata.py): 2020 Census urban areas and the US outline
+    "us_urban": "https://www2.census.gov/geo/tiger/GENZ2020/shp/cb_2020_us_ua20_corrected_500k.zip",
+    "us_nation": "https://www2.census.gov/geo/tiger/GENZ2020/shp/cb_2020_us_nation_5m.zip",
 }
 
 
