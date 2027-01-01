@@ -16,6 +16,15 @@ Inputs
   * Fused smoke rasters from fuse_multiscale_products.py (<output_dir>/<grid>/fused/rasters/fused_smoke_*.tif;
     bands p_1, ensemble_p1_q05, tempo_age_minutes, ...; tag threshold = fused decision threshold).
 
+Other TEMPO products get the same treatment with `product: hcho | uvai | o3` in the config (default no2; see PRODUCTS for
+their variables, quality levels and cloud limits). The `no2:` section keeps its name and holds the settings of whichever
+product is screened (`gas:` is accepted too). hcho reads TEMPO_HCHO_L3; uvai and o3 read the gridded files of
+preprocessing/data_pull/pull_tempo_o3tot_l2.py, whose cloud fraction is the retrieval's own fc.
+
+Held-out fused maps (sit_fuse.fusion.heldout): `fused.globs: [...]` instead of dir / grid, and `decision: discrete` in
+the smoke variant, because those maps carry one cutoff per availability pattern, stored as the decision itself.
+Fire sources may use `glob:` (cropped maps with a scene_time tag) instead of `geo_dir:`.
+
 Method (per case bbox and NO2 scan)
   1. NO2 window read on its native 0.02 deg grid (north-up).
   2. Fused frames with scene_time in [scan start - window, scan end + window] are averaged onto the NO2 cells
@@ -49,6 +58,7 @@ Outputs (<output_dir>)
                                          fire_p_max, fire_distance_km, near_fire (1 / 0, NaN without fire products)
   rows/<case>/<no2 stem>.json            coverage rows (existing rasters + rows are skipped unless --overwrite)
   no2_coverage_scenes.csv, no2_coverage_summary.csv, no2_coverage_by_hour.csv, figures/*.png
+  (names start with the product key: no2, hcho, uvai, o3; the columns vcd_* hold that product's own quantity)
 """
 
 from __future__ import annotations
@@ -56,6 +66,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import glob
 import logging
 import re
 import sys
@@ -75,7 +86,6 @@ from rasterio.windows import from_bounds
 import sf_uq_utils as U
 
 LOG = logging.getLogger("no2_smoke_mask")
-NO2_RE = re.compile(r"TEMPO_NO2_L3_(V\d+)_(\d{8}T\d{6}Z)_S(\d{3})(?:_subset)?\.nc$")
 FUSED_RE = re.compile(r"(\d{8}T\d{6})Z")
 DEFAULT_CLOUD_THRESHOLD = {"V03": 0.2, "V04": 0.1}
 CLASSES = {0: "no_retrieval", 1: "clear", 2: "cloud_screened", 3: "smoke_recovered", 4: "smoke_thick_cloud",
@@ -84,15 +94,35 @@ VARS = {"vcd": "product/vertical_column_troposphere", "vcd_unc": "product/vertic
         "qa": "product/main_data_quality_flag", "ecf": "support_data/eff_cloud_fraction",
         "cld_p": "support_data/amf_cloud_pressure", "sza": "geolocation/solar_zenith_angle"}
 
+_HCHO = {**VARS, "vcd": "product/vertical_column", "vcd_unc": "product/vertical_column_uncertainty"}
+_O3TOT = {"vcd": "product/column_amount_o3", "qa": "product/main_data_quality_flag", "ecf": "product/fc",
+          "cld_p": "support_data/cloud_pressure", "sza": "geolocation/solar_zenith_angle"}
+# file: collection part of the file name; cloud: default limit per version; low: lower colour limit (None: 2nd percentile)
+PRODUCTS = {
+    "no2": {"file": "TEMPO_NO2_L3", "vars": VARS, "cloud": DEFAULT_CLOUD_THRESHOLD, "label": "trop. NO2", "low": 0},
+    "hcho": {"file": "TEMPO_HCHO_L3", "vars": _HCHO, "cloud": DEFAULT_CLOUD_THRESHOLD, "label": "HCHO", "low": 0},
+    "uvai": {"file": "TEMPO_O3TOT_L2G", "vars": {**_O3TOT, "vcd": "product/uv_aerosol_index"}, "cloud": {"V04": 0.5},
+             "label": "UV aerosol index", "low": None},
+    "o3": {"file": "TEMPO_O3TOT_L2G", "vars": _O3TOT, "cloud": {"V04": 0.5}, "label": "total ozone", "low": None}}
+
+
+def product(cfg):
+    return PRODUCTS[cfg.get("product", "no2")]
+
+
+def key(cfg):
+    return cfg.get("product", "no2")
+
 
 # ---------------------------------------------------------------------------
 # NO2 L3
 
 def no2_files(cfg) -> pd.DataFrame:
-    c = cfg["no2"]
+    c, name = cfg["no2"], product(cfg)["file"]
+    rx = re.compile(name + r"_(V\d+)_(\d{8}T\d{6}Z)_S(\d{3})(?:_subset)?\.nc$")
     rows = {}
-    for f in sorted(Path(c["dir"]).glob(c.get("glob", "TEMPO_NO2_L3_*.nc"))):
-        m = NO2_RE.search(f.name)
+    for f in sorted(Path(c["dir"]).glob(c.get("glob", name + "_*.nc"))):
+        m = rx.search(f.name)
         if not m:
             continue
         key = (m.group(2), m.group(3))
@@ -170,7 +200,7 @@ def _attr_time(attrs, key):
 
 def cloud_threshold(cfg, version):
     t = cfg["no2"].get("cloud_threshold", "auto")
-    return float(DEFAULT_CLOUD_THRESHOLD.get(version, 0.2)) if t in (None, "auto") else float(t)
+    return float(product(cfg)["cloud"].get(version, 0.2)) if t in (None, "auto") else float(t)
 
 
 # ---------------------------------------------------------------------------
@@ -181,20 +211,28 @@ _FUSED_CACHE: dict[str, pd.DataFrame] = {}
 
 def fused_index(cfg) -> pd.DataFrame:
     """Fused frame table (cached per process)."""
-    key = json.dumps(cfg["fused"], sort_keys=True, default=str)
-    if key not in _FUSED_CACHE:
-        _FUSED_CACHE[key] = _fused_index(cfg)
-    return _FUSED_CACHE[key]
+    k = json.dumps(cfg["fused"], sort_keys=True, default=str)
+    if k not in _FUSED_CACHE:
+        _FUSED_CACHE[k] = _fused_index(cfg)
+    return _FUSED_CACHE[k]
 
 
 def _fused_index(cfg) -> pd.DataFrame:
     c = cfg["fused"]
-    root = Path(c["dir"]) / c.get("grid", "fine") / "fused" / "rasters"
+    if c.get("globs"):
+        root, files = c["globs"], sorted({x for g in c["globs"] for x in glob.glob(g, recursive=True)})
+    else:
+        root = Path(c["dir"]) / c.get("grid", "fine") / "fused" / "rasters"
+        files = sorted(root.glob(c.get("glob", "fused_smoke_*.tif")))
     rows = []
-    for f in sorted(root.glob(c.get("glob", "fused_smoke_*.tif"))):
-        with rasterio.open(f) as s:
-            t = s.tags()
-            bands = list(s.descriptions)
+    for f in map(Path, files):
+        try:
+            with rasterio.open(f) as s:
+                t = s.tags()
+                bands = list(s.descriptions)
+        except rasterio.errors.RasterioIOError as e:
+            LOG.warning("fused map %s skipped: %s", f, e)
+            continue
         st = t.get("scene_time")
         if st is None:
             m = FUSED_RE.search(f.name)
@@ -310,6 +348,9 @@ def fire_index(cfg) -> pd.DataFrame | None:
         from uq_viz.data import GeoProductIndex
         parts = []
         for src in fc["sources"]:
+            if src.get("glob"):
+                parts.append(_fire_maps(src))
+                continue
             model = src.get("model", "hist_gradient_boosting")
             try:
                 idx = GeoProductIndex(src["geo_dir"], src.get("product", "fire"), [model], src.get("manifest"))
@@ -329,6 +370,26 @@ def fire_index(cfg) -> pd.DataFrame | None:
                      df.scene_time.min(), df.scene_time.max())
         _FIRE_CACHE[key] = df
     return _FIRE_CACHE[key]
+
+
+def _fire_maps(src):
+    """Rows of a `glob:` fire source: GeoTIFFs with a scene_time tag, read like the geo products."""
+    rows = []
+    for f in sorted(glob.glob(src["glob"], recursive=True)):
+        try:
+            with rasterio.open(f) as s:
+                t, bands = s.tags(), list(s.descriptions)
+            ts = pd.Timestamp(t["scene_time"])
+        except (rasterio.errors.RasterioIOError, KeyError, ValueError) as e:
+            LOG.warning("fire map %s skipped: %s: %s", f, type(e).__name__, e)
+            continue
+        rows.append({"source": src.get("name", "fire"), "path": f,
+                     "scene_time": ts.tz_convert("UTC") if ts.tzinfo else ts.tz_localize("UTC"),
+                     "threshold": float(t.get("threshold", "nan")), "bands": bands,
+                     "mask_layer": src.get("mask_layer", "pred_label"), "p_layer": src.get("layer", "p_1")})
+    if not rows:
+        LOG.warning("fire source %s: no readable file matches %s", src.get("name"), src["glob"])
+    return pd.DataFrame(rows, columns=["source", "path", "scene_time", "threshold", "bands", "mask_layer", "p_layer"])
 
 
 def fire_layers(fidx, t0, t1, prof, fc):
@@ -392,6 +453,20 @@ def smoke_threshold(F, v):
     return np.float32(v["threshold"])
 
 
+def smoke_mask(F, v, shape):
+    """(probability, smoke decision) of a variant on the product grid."""
+    p = F.get(v["band"]) if F else None
+    p = np.full(shape, np.nan, np.float32) if p is None else p
+    if v.get("decision"):                       # decision stored in the map: most of the cell is smoke
+        d = F.get(v["decision"]) if F else None
+        return p, np.zeros(shape, bool) if d is None else np.isfinite(p) & (np.nan_to_num(d) >= 0.5)
+    return p, np.isfinite(p) & (p >= smoke_threshold(F, v))
+
+
+def smoke_bands(cfg):
+    return list(dict.fromkeys(b for v in variants(cfg) for b in (v["band"], v.get("decision")) if b))
+
+
 def classify(N, smoke, thr_ecf, cap, qa_max, min_cld_p=None, sza_max=None):
     """Class map 0..5 (see CLASSES) for one ECF threshold / recovery cap / smoke mask."""
     observed = np.isfinite(N["vcd"]) & np.isfinite(N["qa"])
@@ -435,12 +510,8 @@ def coverage_rows(N, F, prof, cfg, meta, FIRE=None):
     near = (np.nan_to_num(FIRE["near_fire"]) >= 1) if FIRE else np.zeros(vcd.shape, bool)
     far = (FIRE["near_fire"] == 0) if FIRE else np.zeros(vcd.shape, bool)
     for v in variants(cfg):
-        p = F.get(v["band"]) if F else None
-        if p is None:
-            p = np.full(vcd.shape, np.nan, np.float32)
-        t_s = smoke_threshold(F, v)
+        p, smoke = smoke_mask(F, v, vcd.shape)
         has = np.isfinite(p)
-        smoke = has & (p >= t_s)
         for te in thrs:
             for cap in caps:
                 cls = classify(N, smoke, te, cap, qa_max, r.get("min_cloud_pressure_hpa"), cfg["no2"].get("sza_max"))
@@ -453,7 +524,7 @@ def coverage_rows(N, F, prof, cfg, meta, FIRE=None):
                     "observed_km2": A(obs), "fused_available_km2": A(obs & has),
                     "baseline_km2": A(base), "updated_km2": A(upd), "added_km2": A(rec),
                     "cloud_screened_km2": A(cls == 2) + A(rec) + A(cls == 4), "thick_cloud_smoke_km2": A(cls == 4),
-                    "qa_rejected_km2": A(cls == 5),
+                    "qa_rejected_km2": A(cls == 5), "smoke_qa_rejected_km2": A((cls == 5) & smoke),
                     "smoke_km2": A(obs & smoke), "smoke_baseline_km2": A(base & smoke), "smoke_updated_km2": A(upd & smoke),
                     "vcd_baseline_mean": _wmean(vcd, area, base), "vcd_added_mean": _wmean(vcd, area, rec),
                     "vcd_clear_smoke_mean": _wmean(vcd, area, base & smoke),
@@ -491,19 +562,19 @@ def process(job):
     jpath = out / "rows" / case / f"{stem}.json"
     if not overwrite and rpath.exists() and jpath.exists():
         return "skipped", str(jpath)
-    got = read_no2(rec["path"], bbox)
+    got = read_no2(rec["path"], bbox, product(cfg)["vars"])
     if got is None:
         return "outside", None
     N, prof, t0, t1 = got
     if N["vcd"] is None or N["ecf"] is None or N["qa"] is None:
-        raise RuntimeError(f"{rec['path']}: missing vertical_column_troposphere, eff_cloud_fraction or QA flag")
+        raise RuntimeError(f"{rec['path']}: missing {product(cfg)['vars']['vcd']}, cloud fraction or quality flag")
     t0 = t0 or rec["file_time"]
     t1 = t1 or (t0 + pd.Timedelta(minutes=60))
     if not np.isfinite(N["vcd"]).any():
         return "empty", None
     vs = variants(cfg)
     fidx = fused_index(cfg)
-    F = match_fused(fidx, t0, t1, prof, [v["band"] for v in vs], cfg["fused"])
+    F = match_fused(fidx, t0, t1, prof, smoke_bands(cfg), cfg["fused"])
     if F is None:
         LOG.warning("%s %s: no fused smoke frame within the scan window; only the cloud mask applies",
                     case, Path(rec["path"]).name)
@@ -512,21 +583,20 @@ def process(job):
     if fc.get("sources") and fc.get("enabled", True) and FIRE is None:
         LOG.info("%s %s: no fire product within the scan window; near_fire not set", case, Path(rec["path"]).name)
     thr = cloud_threshold(cfg, rec["version"])
-    meta = {"case": case, "no2_file": Path(rec["path"]).name, "version": rec["version"], "scan": rec["scan"],
+    meta = {"case": case, f"{key(cfg)}_file": Path(rec["path"]).name, "version": rec["version"], "scan": rec["scan"],
             "scan_start": t0.isoformat(), "scan_end": t1.isoformat(), "cloud_threshold": thr}
     rows = coverage_rows(N, F, prof, cfg, meta, FIRE)
     # raster: primary variant, version threshold, first recovery cap
     v0 = vs[0]
-    p0 = F.get(v0["band"]) if F else np.full(N["vcd"].shape, np.nan, np.float32)
-    t_s = smoke_threshold(F, v0)
-    smoke = np.isfinite(p0) & (p0 >= t_s)
+    _, smoke = smoke_mask(F, v0, N["vcd"].shape)
     caps = cfg.get("recovery", {}).get("max_cloud_fraction", [None])
     cap0 = caps[0] if isinstance(caps, list) else caps
     cls = classify(N, smoke, thr, cap0, float(cfg["no2"].get("qa_max", 0)),
                    cfg.get("recovery", {}).get("min_cloud_pressure_hpa"), cfg["no2"].get("sza_max"))
     nanv = np.full(N["vcd"].shape, np.nan, np.float32)
-    bands = {"vertical_column_troposphere": N["vcd"],
-             "vertical_column_troposphere_uncertainty": N["vcd_unc"] if N.get("vcd_unc") is not None else nanv,
+    vname = product(cfg)["vars"]["vcd"].rpartition("/")[2]
+    bands = {vname: N["vcd"],
+             f"{vname}_uncertainty": N["vcd_unc"] if N.get("vcd_unc") is not None else nanv,
              "eff_cloud_fraction": N["ecf"], "main_data_quality_flag": N["qa"],
              "amf_cloud_pressure": N["cld_p"] if N.get("cld_p") is not None else nanv}
     for v in vs:
@@ -534,15 +604,15 @@ def process(job):
     bands.update({"fused_dt_minutes": F["dt_minutes"] if F else nanv,
                   "fused_time_source": F["time_source"] if F else nanv,
                   "mask_class": np.where(cls > 0, cls, np.nan).astype(np.float32),
-                  "no2_cloud_mask_only": np.where(cls == 1, N["vcd"], np.nan),
-                  "no2_smoke_aware_mask": np.where((cls == 1) | (cls == 3), N["vcd"], np.nan)})
+                  f"{key(cfg)}_cloud_mask_only": np.where(cls == 1, N["vcd"], np.nan),
+                  f"{key(cfg)}_smoke_aware_mask": np.where((cls == 1) | (cls == 3), N["vcd"], np.nan)})
     if fc.get("sources") and fc.get("enabled", True):     # fixed band set whether or not fire was found
         for b in ("fire_detected", "fire_p_max", "fire_distance_km", "near_fire"):
             bands[b] = FIRE[b] if FIRE else nanv
-    tags = {"case": case, "no2_file": Path(rec["path"]).name, "scan_start": t0.isoformat(), "scan_end": t1.isoformat(),
+    tags = {"case": case, f"{key(cfg)}_file": Path(rec["path"]).name, "scan_start": t0.isoformat(), "scan_end": t1.isoformat(),
             "cloud_threshold": thr, "qa_max": cfg["no2"].get("qa_max", 0), "smoke_variant": v0["name"],
             "recovery_max_cloud_fraction": cap0, "classes": json.dumps(CLASSES),
-            "fused_dir": cfg["fused"]["dir"], "fused_grid": cfg["fused"].get("grid", "fine")}
+            "fused_dir": cfg["fused"].get("dir") or json.dumps(cfg["fused"].get("globs")), "fused_grid": cfg["fused"].get("grid", "fine")}
     if FIRE:
         tags.update({"fire_sources": json.dumps(FIRE["sources"]), "fire_buffer_km": FIRE["buffer_km"],
                      "fire_window_minutes": fc.get("window_minutes", 30)})
@@ -569,11 +639,17 @@ def case_list(cfg):
 def stage_pull(cfg):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "preprocessing" / "data_pull"))
     import pull_tempo_no2_l3 as P
-    pc = cfg.get("pull", {})
+    pc, name_ = cfg.get("pull", {}), product(cfg)["file"]
     for name, bbox, start, end in case_list(cfg):
         LOG.info("pull %s: %s .. %s bbox %s", name, start, end, bbox)
-        P.run(start.to_pydatetime(), end.to_pydatetime(), Path(cfg["no2"]["dir"]), bbox,
-              cfg["no2"].get("versions", ["V04", "V03"]), threads=int(pc.get("threads", 4)),
+        t0, t1, d = start.to_pydatetime(), end.to_pydatetime(), Path(cfg["no2"]["dir"])
+        if name_ == "TEMPO_O3TOT_L2G":
+            import pull_tempo_o3tot_l2 as O
+            O.run(t0, t1, d, bbox, threads=int(pc.get("threads", 4)), access=pc.get("access", "https"),
+                  dry_run=bool(pc.get("dry_run", False)))
+            continue
+        P.run(t0, t1, d, bbox, cfg["no2"].get("versions", ["V04", "V03"]), short_name=name_,
+              threads=int(pc.get("threads", 4)),
               access=pc.get("access", "https"), subset=bool(pc.get("subset", True)),
               delete_full=bool(pc.get("delete_full", False)), dry_run=bool(pc.get("dry_run", False)))
 
@@ -582,7 +658,7 @@ def stage_mask(cfg, workers, overwrite):
     out = Path(cfg["output_dir"])
     files = no2_files(cfg)
     if files.empty:
-        raise FileNotFoundError(f"no TEMPO_NO2_L3 files in {cfg['no2']['dir']}")
+        raise FileNotFoundError(f"no {product(cfg)['file']} files in {cfg['no2']['dir']}")
     fused_index(cfg)                                   # fail early if the fused products are missing
     fire_index(cfg)                                    # warn early if configured fire products are missing
     jobs = []
@@ -590,7 +666,7 @@ def stage_mask(cfg, workers, overwrite):
         sel = files[(files.file_time >= start) & (files.file_time < end)]
         if cfg["no2"].get("scans"):
             sel = sel[sel.scan.isin(cfg["no2"]["scans"])]
-        LOG.info("%s: %d NO2 scan(s)", name, len(sel))
+        LOG.info("%s: %d %s scan(s)", name, len(sel), key(cfg))
         jobs += [(cfg, name, bbox, r._asdict(), out, overwrite) for r in sel.itertuples(index=False)]
     stats = {}
     if workers <= 1:
@@ -615,6 +691,7 @@ def summarize(df):
     keys = ["case", "variant", "ecf_threshold", "recovery_cap"]
     num = ["observed_km2", "fused_available_km2", "baseline_km2", "updated_km2", "added_km2", "cloud_screened_km2",
            "thick_cloud_smoke_km2", "smoke_km2", "smoke_baseline_km2", "smoke_updated_km2"]
+    num += [c for c in ("qa_rejected_km2", "smoke_qa_rejected_km2") if c in df]
     fire = [c for c in ("near_fire_km2", "near_fire_baseline_km2", "near_fire_updated_km2", "near_fire_added_km2",
                         "near_fire_smoke_km2", "far_fire_baseline_km2", "far_fire_added_km2", "fire_detected_km2")
             if c in df]
@@ -660,16 +737,16 @@ def stage_compare(cfg):
         raise FileNotFoundError(f"no coverage rows under {out / 'rows'} (run --stage mask)")
     df = pd.DataFrame(rows)
     df["scan_start"] = pd.to_datetime(df["scan_start"], utc=True)
-    df.sort_values(["case", "scan_start", "variant", "ecf_threshold"]).to_csv(out / "no2_coverage_scenes.csv", index=False)
+    df.sort_values(["case", "scan_start", "variant", "ecf_threshold"]).to_csv(out / f"{key(cfg)}_coverage_scenes.csv", index=False)
     s = summarize(df)
-    s.to_csv(out / "no2_coverage_summary.csv", index=False)
+    s.to_csv(out / f"{key(cfg)}_coverage_summary.csv", index=False)
     d = df.copy()
     d["hour_utc"] = d.scan_start.dt.hour
     h = d.groupby(["case", "variant", "ecf_threshold", "recovery_cap", "hour_utc"], dropna=False)[
         ["observed_km2", "baseline_km2", "updated_km2", "added_km2", "smoke_km2", "smoke_baseline_km2",
          "smoke_updated_km2"] + [c for c in ("near_fire_km2", "near_fire_baseline_km2", "near_fire_updated_km2",
                                              "near_fire_added_km2") if c in d]].sum(min_count=1).reset_index()
-    h.to_csv(out / "no2_coverage_by_hour.csv", index=False)
+    h.to_csv(out / f"{key(cfg)}_coverage_by_hour.csv", index=False)
     LOG.info("summary (%d rows):\n%s", len(s), s[["case", "variant", "ecf_threshold", "recovery_cap", "n_scans",
                                                   "baseline_km2", "updated_km2", "coverage_gain_pct",
                                                   "smoke_retained_baseline_frac", "smoke_retained_updated_frac"]]
@@ -684,6 +761,8 @@ def figures(cfg, df, s):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap
+    K, label, low = key(cfg), product(cfg)["label"], product(cfg)["low"]
+    vname = product(cfg)["vars"]["vcd"].rpartition("/")[2]
     out = Path(cfg["output_dir"]) / "figures"
     out.mkdir(parents=True, exist_ok=True)
     v0 = variants(cfg)[0]["name"]
@@ -726,7 +805,7 @@ def figures(cfg, df, s):
             ax.plot(g.scan_start, g.near_fire_km2 / 1e3, color="#ff8c00", lw=0.8, ls="--", label="near-fire area")
             ax.plot(g.scan_start, g.near_fire_updated_km2 / 1e3, color="#ff8c00", marker="x", lw=0.8, ls=":",
                     label="near fire, retained (cloud + smoke)")
-        ax.set(ylabel="10$^3$ km$^2$", title=f"{case}: NO2 retrievals inside fused smoke"
+        ax.set(ylabel="10$^3$ km$^2$", title=f"{case}: {label} retrievals inside fused smoke"
                + (" and near fire" if has_fire else "") + " per scan")
         ax.legend(frameon=False, fontsize=8)
         fig.autofmt_xdate()
@@ -745,7 +824,7 @@ def figures(cfg, df, s):
         for r in g.nlargest(k, "added_km2").itertuples():
             if r.added_km2 <= 0:
                 continue
-            f = root / case / f"{r.no2_file.replace('_subset', '').replace('.nc', '')}_{case}.tif"
+            f = root / case / f"{getattr(r, K + '_file').replace('_subset', '').replace('.nc', '')}_{case}.tif"
             if not f.exists():
                 continue
             with rasterio.open(f) as src:
@@ -754,14 +833,16 @@ def figures(cfg, df, s):
                 for a in A.values():
                     a[a == src.nodata] = np.nan
                 ext = (src.bounds.left, src.bounds.right, src.bounds.bottom, src.bounds.top)
-            vmax = np.nanpercentile(A["vertical_column_troposphere"], 98) if np.isfinite(A["vertical_column_troposphere"]).any() else 1
+            ok = np.isfinite(A[vname]).any()
+            vmax = np.nanpercentile(A[vname], 98) if ok else 1
+            vmin = low if low is not None else (np.nanpercentile(A[vname], 2) if ok else 0)
             fire_map = "near_fire" in A and np.isfinite(A["near_fire"]).any()
             fig, ax = plt.subplots(1, 6 if fire_map else 5, figsize=(22.5 if fire_map else 19, 3.8))
             panels = [("eff_cloud_fraction", "effective cloud fraction", "Blues_r", 0, 1),
                       (f"{v0}_smoke_p", "SIT-FUSE fused smoke p", smoke_cmap, 0, 1),
                       ("mask_class", "class", cmap_cls, 0.5, 5.5),
-                      ("no2_cloud_mask_only", "trop. NO2, cloud mask", "jet", 0, vmax),
-                      ("no2_smoke_aware_mask", "trop. NO2, cloud + smoke", "jet", 0, vmax)]
+                      (f"{K}_cloud_mask_only", f"{label}, cloud mask", "jet", vmin, vmax),
+                      (f"{K}_smoke_aware_mask", f"{label}, cloud + smoke", "jet", vmin, vmax)]
             if fire_map:
                 panels.append(("fire_distance_km", "distance to SIT-FUSE fire (km)", "inferno_r", 0,
                                float((cfg.get("fire") or {}).get("max_distance_km", 200))))
@@ -769,11 +850,12 @@ def figures(cfg, df, s):
                 im = a.imshow(A.get(b, np.full((2, 2), np.nan)), extent=ext, cmap=cm, vmin=lo, vmax=hi,
                               interpolation="nearest")
                 a.set_title(t, fontsize=9)
+                a.locator_params(axis="x", nbins=3)
                 cb = fig.colorbar(im, ax=a, shrink=0.75)
                 if b == "mask_class":
                     cb.set_ticks([1, 2, 3, 4, 5])
                     cb.set_ticklabels(["clear", "cloud", "smoke rec.", "smoke thick", "QA"])
-                if fire_map and (b.startswith("no2_") or b in ("mask_class", "fire_distance_km")):
+                if fire_map and (b.startswith(K + "_") or b in ("mask_class", "fire_distance_km")):
                     nf = np.nan_to_num(A["near_fire"])            # near-fire outline (mask unchanged)
                     if nf.max() >= 1:
                         ny, nx = nf.shape
@@ -784,7 +866,7 @@ def figures(cfg, df, s):
             if fire_map and pd.notna(getattr(r, "near_fire_added_km2", np.nan)):
                 fire_note = (f"; {r.near_fire_added_km2:,.0f} km$^2$ of it within {r.fire_buffer_km:g} km of fire "
                              "(orange outline)")
-            fig.suptitle(f"{case}  {r.no2_file}  added {r.added_km2:,.0f} km$^2$ (ECF >= {r.ecf_threshold:g}){fire_note}",
+            fig.suptitle(f"{case}  {getattr(r, K + '_file')}  added {r.added_km2:,.0f} km$^2$ (ECF >= {r.ecf_threshold:g}){fire_note}",
                          fontsize=10)
             fig.tight_layout()
             fig.savefig(out / f"map_{case}_{r.scan_start:%Y%m%dT%H%M}.png", dpi=130)
@@ -800,6 +882,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = yaml.safe_load(Path(a.config).read_text())
+    cfg["no2"] = cfg.get("gas") or cfg["no2"]
+    if key(cfg) not in PRODUCTS:
+        sys.exit(f"product {key(cfg)!r}: choose one of {sorted(PRODUCTS)}")
     workers = a.workers or int(cfg.get("workers", 1))
     if a.stage in ("pull", "all") and cfg.get("pull", {}).get("enabled", a.stage == "pull"):
         stage_pull(cfg)
