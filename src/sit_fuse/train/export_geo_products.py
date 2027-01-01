@@ -110,8 +110,8 @@ import pandas as pd
 
 from sit_fuse.train.classifier_utils import load_json, load_yaml
 
-from sf_uq_utils import (OUT_NODATA, conformal_group_key, layer_info, load_matchups, pixel_area_km2,
-                         save_json)
+from sf_uq_utils import (OUT_NODATA, apply_water_mask, conformal_group_key, layer_info, load_matchups, pixel_area_km2,
+                         save_json, water_mask)
 
 LOG = logging.getLogger("sf-uq-geo")
 
@@ -262,6 +262,12 @@ def write_scene_raster(path: Path, arrays: dict, tg: dict, tags: dict, cog: bool
         rasterio.shutil.copy(tmp, path, driver="COG", compress="DEFLATE")
         os.remove(tmp)
     os.replace(path, final)
+
+
+def raster_tag(path, name):
+    import rasterio
+    with rasterio.open(path) as src:
+        return src.tags().get(name)
 
 
 def read_existing_raster(path: Path, names: list, tg: dict, deps: list) -> dict | None:
@@ -458,6 +464,9 @@ def export_model(cfg: dict, model: str, layer_dir: Path, out_dir: Path, records:
     every = gx.get("every_minutes")
     scenes = thin_scenes(scenes, records, every, gx.get("offset_minutes", 0))
     skip, n_reused = bool(gx.get("skip_existing", True)), 0
+    wcfg = cfg.get("water_mask") or None
+    wtag = json.dumps(wcfg, sort_keys=True) if wcfg else None
+    n_wet = 0
     for scene in scenes:
         pid = scene["pair_id"]
         lpaths = scene.get("layers", {})
@@ -467,36 +476,46 @@ def export_model(cfg: dict, model: str, layer_dir: Path, out_dir: Path, records:
             skipped.append({"pair_id": pid, "reason": "no requested layers"})
             continue
         rec = records.get(pid) or records.get(scene.get("head_outputs"))
-        src, g = resolve_grid(scene, lpaths[names[0]], rec)
+        rpath = out_dir / "rasters" / f"{model}_{pid}.tif"
+        gone = not Path(lpaths[names[0]]).exists()          # inference layers deleted after the first export
+        src, g = ("existing raster", _grid_of(rpath)) if gone else resolve_grid(scene, lpaths[names[0]], rec)
         if g is None:
             LOG.warning("%s: no georeferencing in layer, head outputs or context-free GeoTIFF; skipped", pid)
             skipped.append({"pair_id": pid, "reason": "no georeferencing"})
             continue
-        tg = target_grid(g, rcfg.get("dst_crs"), rcfg.get("resolution"))
+        tg = {**g, "warp": False} if gone else target_grid(g, rcfg.get("dst_crs"), rcfg.get("resolution"))
         rs = rcfg.get("resampling", "nearest")
-        rpath = out_dir / "rasters" / f"{model}_{pid}.tif"
         arrays = None
         if skip and rcfg.get("enabled", True):
             arrays = read_existing_raster(rpath, names, tg, [lpaths[n] for n in names])
         reused = arrays is not None
+        if gone and not reused:
+            LOG.warning("%s: inference layers deleted and no usable map; skipped", pid)
+            skipped.append({"pair_id": pid, "reason": "inference layers deleted"})
+            continue
         if reused:          # summary / mask layers outside geo_export.layers are not in the raster
-            arrays.update({n: warp(read_layer(lpaths[n]), g, tg, n in CATEGORICAL, rs) for n in extra})
+            arrays.update({n: warp(read_layer(lpaths[n]), g, tg, n in CATEGORICAL, rs) for n in extra
+                           if Path(lpaths[n]).exists()})
             n_reused += 1
         else:
             arrays = {n: warp(read_layer(lpaths[n]), g, tg, n in CATEGORICAL, rs) for n in names + extra}
+        if wcfg:
+            if str(scene.get("product") or "fire").lower() == "smoke":
+                raise ValueError("water_mask is for fire products; smoke is real over water")
+            n_wet += apply_water_mask(arrays, water_mask(tg, wcfg))
         t = scene_time(scene, rec)
         meta = {"pair_id": pid, "model": model, "scene_time": t, "date": scene.get("date"),
                 "classifier_split": scene.get("classifier_split"), "split_stratum": scene.get("split_stratum"),
                 "product": scene.get("product")}
 
-        if rcfg.get("enabled", True) and reused:
+        if rcfg.get("enabled", True) and reused and raster_tag(rpath, "water_mask") == wtag:
             written.append(str(rpath))
         elif rcfg.get("enabled", True):
             tags = {**{k: v for k, v in meta.items() if v is not None}, "georef_source": src,
                     "threshold": scene.get("threshold", manifest.get("threshold")),
                     "threshold_group": scene.get("threshold_group"),
                     "selective_measure": (manifest.get("selective") or {}).get("measure"),
-                    "head_outputs": scene.get("head_outputs")}
+                    "head_outputs": scene.get("head_outputs"), "water_mask": wtag}
             tags = {k: v for k, v in tags.items() if v is not None}
             write_scene_raster(rpath, {n: arrays[n] for n in names}, tg, tags, bool(rcfg.get("cog", True)))
             written.append(str(rpath))
@@ -535,7 +554,7 @@ def export_model(cfg: dict, model: str, layer_dir: Path, out_dir: Path, records:
             pix.append(g2.to_crs(vec_crs))
 
     outs = {"rasters": written, "skipped": skipped, "every_minutes": every or None,
-            "n_scenes": len(scenes), "pair_ids": [sc["pair_id"] for sc in scenes]}
+            "water_mask": wcfg, "n_scenes": len(scenes), "pair_ids": [sc["pair_id"] for sc in scenes]}
     cat = lambda L: pd.concat(L, ignore_index=True) if L else None
     # Layer name follows the product (smoke | fire); geo_export.vectors.polygon_name overrides it.
     prods = {str(s.get("product") or "").lower() for s in manifest["scenes"]} - {""}
@@ -544,6 +563,8 @@ def export_model(cfg: dict, model: str, layer_dir: Path, out_dir: Path, records:
     outs["scene_footprints"] = _write_vectors(cat(foots), out_dir / f"{model}_scene_footprints", formats)
     if pix:
         outs["pixels"] = _write_vectors(cat(pix), out_dir / f"{model}_pixels", ["parquet"])
+    if wcfg:
+        LOG.info("%s: water mask %s removed %d fire cells", model, wtag, n_wet)
     LOG.info("%s: %d rasters (%d reused), %d polygons, %d footprints, %d skipped", model, len(written), n_reused,
              sum(len(p) for p in polys), len(foots), len(skipped))
     return outs
@@ -563,6 +584,8 @@ def existing_entry(entry, layer_dir: Path, cfg: dict, records: dict):
     written before pair_ids were recorded are checked through their raster names. None -> export the model.
     """
     if not isinstance(entry, dict) or not entry.get("rasters"):
+        return None
+    if (entry.get("water_mask") or None) != (cfg.get("water_mask") or None):
         return None
     man = layer_dir / "inference_manifest.json"
     t0 = man.stat().st_mtime
@@ -663,10 +686,18 @@ def main():
     ap.add_argument("--overwrite", action="store_true",
                     help="rewrite every model and raster (default: geo_export.skip_existing, true, reuses "
                          "complete existing outputs)")
+    ap.add_argument("--water-mask", type=float, default=None, metavar="FRACTION",
+                    help="fire products: cells with at least this water share become no fire (e.g. 0.5; top-level "
+                         "water_mask). Existing rasters are updated in place; removing the mask again needs "
+                         "--overwrite")
+    ap.add_argument("--shore-km", type=float, default=0.0, help="with --water-mask: keep water this close to land")
     from sit_fuse.parallel_utils import add_parallel_args, setup_compute
     add_parallel_args(ap, shard=False, merge=False)
     a = ap.parse_args()
     cfg = load_yaml(a.yaml_config)
+    if a.water_mask is not None:
+        cfg["water_mask"] = {**(cfg.get("water_mask") or {}), "min_water_fraction": a.water_mask,
+                             "shore_km": a.shore_km}
     n_workers, threads = setup_compute(cfg, a.num_threads, a.workers)
     run(cfg, a.models, a.inference_dir, a.output_dir, a.update_manifest, n_workers, threads,
         a.every_minutes, a.offset_minutes, a.overwrite)

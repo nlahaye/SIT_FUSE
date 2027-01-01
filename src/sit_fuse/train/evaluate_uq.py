@@ -85,6 +85,7 @@ from sf_uq_utils import (
     conformal_group_key,
     reference_target_cfg,
     align_reference,
+    apply_water_mask,
     decide,
     pixel_area_km2,
     read_head_outputs,
@@ -94,6 +95,7 @@ from sf_uq_utils import (
     select_threshold,
     select_threshold_multiclass,
     threshold_grid,
+    water_mask,
 )
 
 LOG = logging.getLogger("evaluate-uq")
@@ -296,23 +298,47 @@ def conflict_strata(d, levels, C):
     return out
 
 
+def geo_raster_layers(scene, prefix, cfg):
+    """({layer: array}, profile) from the scene's map of export_geo_products.py; ({}, None) without a map."""
+    gx = cfg.get("geo_export", {}) or {}
+    path = Path(gx.get("output_dir") or Path(cfg["output_dir"]) / "geo") / prefix / "rasters" / \
+        f"{prefix}_{scene['pair_id']}.tif"
+    if not path.exists():
+        return {}, None
+    with rasterio.open(path) as src:
+        a, names, profile = src.read().astype(np.float64), src.descriptions, src.profile.copy()
+    a[~np.isfinite(a) | (a == OUT_NODATA)] = np.nan
+    return dict(zip(names, a)), profile
+
+
 def load_scene(scene, prefix, layer_dir, C, cfg, with_refs=True):
-    """Full-resolution arrays for one scene."""
-    _, profile, _ = read_head_outputs(scene["head_outputs"])
-    lay = lambda n: layer_dir / f"{prefix}_{scene['pair_id']}_{n}.tif"
-    P = np.stack([_read_layer(lay(f"p_{c}")) for c in range(C)], axis=-1)
+    """Full-resolution arrays for one scene: inference layers, or its exported map once those were deleted."""
+    stem = f"{prefix}_{scene['pair_id']}_"
+    if (layer_dir / f"{stem}p_1.tif").exists():
+        _, profile, _ = read_head_outputs(scene["head_outputs"])
+        L = {f.stem[len(stem):]: _read_layer(f) for n in ("p_*", *UNCERTAINTY_LAYERS, "pred_label", "ensemble_p*_q*",
+             "selective_flag", "excluded_cluster_mask") for f in layer_dir.glob(f"{stem}{n}.tif")}
+    else:
+        L, profile = geo_raster_layers(scene, prefix, cfg)
+        if not {"p_1", "pred_label"} <= set(L) or C != 2:
+            raise FileNotFoundError(f"{scene['pair_id']}: no inference layers in {layer_dir} and no exported map")
+        L["p_0"] = 1 - L["p_1"]
+    P = np.stack([L[f"p_{c}"] for c in range(C)], axis=-1)
     valid = np.isfinite(P).all(axis=-1)
-    sc = {"profile": profile, "P": P, "valid": valid,
-          "pred": np.nan_to_num(_read_layer(lay("pred_label")), nan=-1).astype(int),
-          "unc": {u: _read_layer(lay(u)) for u in UNCERTAINTY_LAYERS if lay(u).exists()},
-          "quant": {}, "flag": None, "refs": {}}
-    for f in layer_dir.glob(f"{prefix}_{scene['pair_id']}_ensemble_p*_q*.tif"):
-        key = f.stem.split(f"{prefix}_{scene['pair_id']}_")[1]   # ensemble_p1_q05
-        c, q = key.replace("ensemble_p", "").split("_q")
-        sc["quant"].setdefault(int(c), {})[int(q)] = _read_layer(f)
-    if lay("selective_flag").exists():
-        sc["flag"] = _read_layer(lay("selective_flag"))
-    sc["excluded"] = _read_layer(lay("excluded_cluster_mask")) if lay("excluded_cluster_mask").exists() else None
+    sc = {"profile": profile, "P": P, "valid": valid, "pred": np.nan_to_num(L["pred_label"], nan=-1).astype(int),
+          "unc": {u: L[u] for u in UNCERTAINTY_LAYERS if u in L},
+          "quant": {}, "flag": L.get("selective_flag"), "refs": {}, "excluded": L.get("excluded_cluster_mask")}
+    for key, a in L.items():                                    # ensemble_p1_q05
+        if key.startswith("ensemble_p") and "_q" in key:
+            c, q = key.replace("ensemble_p", "").split("_q")
+            sc["quant"].setdefault(int(c), {})[int(q)] = a
+    if cfg.get("water_mask"):      # fire products: water cells scored as "no fire" (sf_uq_utils.water_mask)
+        L.update({f"p_{c}": P[..., c] for c in range(C)}, pred_label=sc["pred"])
+        wet = water_mask(profile, cfg["water_mask"])
+        if wet is None:
+            LOG.warning("%s: no georeferencing; water mask not applied", scene["pair_id"])
+        else:
+            apply_water_mask(L, wet & valid)
     if with_refs:
         if scene.get("truth"):
             sc["refs"]["primary"] = align_reference(scene["truth"], profile, _target_cfg(cfg))
@@ -1583,9 +1609,18 @@ def main():
     ap.add_argument("--models", nargs="+", default=None)
     ap.add_argument("--compare-only", action="store_true",
                     help="only build the cross-model tables from models evaluated in separate runs")
+    ap.add_argument("--output-dir", default=None, help="overrides evaluation.output_dir")
+    ap.add_argument("--water-mask", type=float, default=None, metavar="FRACTION",
+                    help="fire products: score cells with at least this water share as no fire (top-level water_mask)")
+    ap.add_argument("--shore-km", type=float, default=0.0, help="with --water-mask: keep water this close to land")
     add_parallel_args(ap, shard=False, merge=False)
     a = ap.parse_args()
     cfg = load_yaml(a.yaml_config)
+    if a.water_mask is not None:
+        cfg["water_mask"] = {**(cfg.get("water_mask") or {}), "min_water_fraction": a.water_mask,
+                             "shore_km": a.shore_km}
+    if a.output_dir:
+        cfg["evaluation"] = {**(cfg.get("evaluation") or {}), "output_dir": a.output_dir}
     n_workers, threads = setup_compute(cfg, a.num_threads, a.workers)
     ev = cfg.get("evaluation", {}) or {}
     models = a.models or ev.get("models") or [cfg.get("inference", {}).get("model")]

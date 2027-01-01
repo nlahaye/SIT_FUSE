@@ -104,10 +104,15 @@ def load_frames(cfg, H, names, grids):
     lon0 = H.get("platform_lon") or {}
     keep = [CTX.index(c) for c in H.get("context", ["age_minutes", "sza", "own_sd"])]
     refs = list(cfg["references"])
-    out, frames, off = {k: [] for k in ("M", "S", "X", "frame", "px", *refs)}, [], 0
+    out, frames, off = {k: [] for k in ("M", "S", "X", "frame", "px", *(["wet"] if cfg.get("water_mask") else []), *refs)}, [], 0
     for gname in grids:
         g = A.Grid.from_cfg(cfg["grids"][gname])
         lon, lat = _lonlat(g)
+        if "wet" in out:
+            from rasterio.transform import from_origin
+            from sit_fuse.train.sf_uq_utils import water_mask
+            wet = water_mask({"crs": g.crs, "transform": from_origin(g.west, g.north, g.res, g.res),
+                              "height": g.height, "width": g.width}, cfg["water_mask"])
         for f in sorted((root / gname).glob("*/*.npz")):
             case = f.parent.name.split(sep)[0]
             if case not in cases:
@@ -132,6 +137,8 @@ def load_frames(cfg, H, names, grids):
             out["X"].append(X[:, keep][:, :, use].transpose(2, 0, 1))
             out["frame"].append(np.full(use.sum(), len(frames), np.int32))
             out["px"].append(np.flatnonzero(use).astype(np.int32))
+            if "wet" in out:
+                out["wet"].append(wet[use])
             for r in refs:
                 out[r].append(lab[r][use] if r in lab else np.full(use.sum(), INVALID, np.uint8))
             frames.append({"grid": gname, "event": f.parent.name, "case": case, "time": t, "file": f.name})
@@ -481,6 +488,9 @@ def run_set(cfg, H, gs, grids, n_jobs, out):
         ix = np.flatnonzero(D["case"] == tgt)
         r = mdl.predict(D["M"][ix].astype(float), D["S"][ix].astype(float), D["X"][ix].astype(float), return_all=True)
         p, hit = apply_cal(r["p"], D["pattern"][ix], C)
+        if "wet" in D:                      # every method gets the same mask, after its own fit and calibration
+            w = D["wet"][ix] & np.isfinite(p)
+            p, hit = np.where(w, 0.0, p), hit & ~w
         pat, day = D["pattern"][ix], D["day"][ix]
         for jr in refs:
             lab = D[jr][ix]
@@ -592,11 +602,19 @@ def main(argv=None):
     ap.add_argument("config")
     ap.add_argument("-n", type=int, default=4, help="parallel fits")
     ap.add_argument("--grid-set", default=None)
+    ap.add_argument("--water-mask", type=float, default=None, metavar="FRACTION",
+                    help="fire only: cells with at least this water share are scored as no fire (e.g. 0.5)")
+    ap.add_argument("--shore-km", type=float, default=0.0, help="with --water-mask: keep water this close to land")
+    ap.add_argument("--out-name", default="heldout", help="folder under out_dir for the scores")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = R.load_cfg(a.config)
     H = cfg["heldout"]
-    out = Path(cfg["out_dir"]) / "heldout"
+    if a.water_mask is not None:
+        if cfg.get("target") == "smoke":
+            sys.exit("--water-mask is for fire; smoke is real over water")
+        cfg["water_mask"] = {"min_water_fraction": a.water_mask, "shore_km": a.shore_km}
+    out = Path(cfg["out_dir"]) / a.out_name
     out.mkdir(parents=True, exist_ok=True)
     T = {k: [] for k in ("metrics", "metrics_by_day", "cutoffs", "gates", "differences")}
     for gs, grids in H["grid_sets"].items():

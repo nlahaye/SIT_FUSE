@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import urllib.request
 import warnings
@@ -501,6 +502,10 @@ NE_LAYERS = {
     "coastline": "https://naciscdn.org/naturalearth/50m/physical/ne_50m_coastline.zip",
     "borders": "https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_0_boundary_lines_land.zip",
     "states": "https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_1_states_provinces_lines.zip",
+    # polygons of the product water mask (sf_uq_utils.water_mask)
+    "land_10m": "https://naciscdn.org/naturalearth/10m/physical/ne_10m_land.zip",
+    "lakes_10m": "https://naciscdn.org/naturalearth/10m/physical/ne_10m_lakes.zip",
+    "lakes_na_10m": "https://naciscdn.org/naturalearth/10m/physical/ne_10m_lakes_north_america.zip",
 }
 
 
@@ -516,7 +521,9 @@ def load_basemap(cache_dir: Path, bounds, layers=("coastline", "borders", "state
             f = cache_dir / Path(NE_LAYERS[name]).name
             if not f.exists():
                 try:
-                    urllib.request.urlretrieve(NE_LAYERS[name], f)
+                    tmp = f.with_name(f"{f.name}.{os.getpid()}.part")     # parallel jobs share the cache
+                    urllib.request.urlretrieve(NE_LAYERS[name], tmp)
+                    tmp.replace(f)
                 except Exception as exc:
                     LOG.warning("basemap %s unavailable (%s)", name, exc)
                     continue

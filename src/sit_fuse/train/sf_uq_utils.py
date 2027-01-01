@@ -1898,6 +1898,74 @@ def pixel_area_km2(profile: dict[str, Any]) -> np.ndarray | None:
     return np.full((H, W), abs(tr.a * tr.e - tr.b * tr.d) * unit ** 2 / 1e6)
 
 
+_WATER_CACHE: dict[str, np.ndarray] = {}
+
+
+def water_mask(profile: dict[str, Any], wcfg: dict[str, Any] | None = None) -> np.ndarray | None:
+    """
+    True where a grid cell is water (ocean or inland lake; Natural Earth 1:10m polygons); None without a CRS.
+
+    min_water_fraction (0.5)  a cell is water when at least this share of its area is water, so mixed shoreline
+                              cells stay land and the coastline is only as sharp as the product grid
+    shore_km (0)              also keep water within this distance of land (for fine grids, e.g. 2 for GOES)
+    cache_dir                 folder of the downloaded polygons (default ~/.cache/sit_fuse/natural_earth)
+    subcells (8)              samples per cell side used for the area share
+    """
+    from rasterio.crs import CRS
+    from rasterio.features import rasterize
+    from rasterio.transform import array_bounds
+    from rasterio.warp import transform_bounds
+    wcfg = wcfg or {}
+    if profile.get("crs") is None or profile.get("transform") is None:
+        return None
+    crs, tr = CRS.from_user_input(profile["crs"]), profile["transform"]
+    H, W, k = int(profile["height"]), int(profile["width"]), int(wcfg.get("subcells", 8))
+    frac, shore = float(wcfg.get("min_water_fraction", 0.5)), float(wcfg.get("shore_km", 0) or 0)
+    key = f"{crs}|{tuple(tr)[:6]}|{H}x{W}|{k}|{frac}|{shore}"
+    if key not in _WATER_CACHE:
+        try:
+            from uq_viz.data import load_basemap
+        except ImportError:
+            from sit_fuse.train.uq_viz.data import load_basemap
+        w, s, e, n = transform_bounds(crs, "EPSG:4326", *array_bounds(H, W, tr))
+        layers = ("land_10m", "lakes_10m", "lakes_na_10m")
+        G = load_basemap(Path(wcfg.get("cache_dir") or "~/.cache/sit_fuse/natural_earth").expanduser(),
+                         (w, e, s, n), layers)
+        if set(layers) - set(G):
+            raise RuntimeError(f"water mask polygons unavailable: {sorted(set(layers) - set(G))}")
+        burn = lambda g: (rasterize(((x, 1) for x in g), (H * k, W * k), transform=tr * tr.scale(1 / k, 1 / k),
+                                    dtype="uint8") == 1) if len(g) else np.zeros((H * k, W * k), bool)
+        poly = {m: [x for x in G[m].to_crs(crs).geometry if x is not None and not x.is_empty] for m in layers}
+        wet = ~burn(poly["land_10m"]) | burn(poly["lakes_10m"] + poly["lakes_na_10m"])
+        out = wet.reshape(H, k, W, k).mean((1, 3)) >= frac
+        if shore > 0 and out.any() and not out.all():
+            from scipy.ndimage import distance_transform_edt
+            m_ = [111.32, 111.32 * np.cos(np.deg2rad((s + n) / 2))] if crs.is_geographic else [1e-3, 1e-3]
+            out &= distance_transform_edt(out, sampling=(abs(tr.e) * m_[0], abs(tr.a) * m_[1])) > shore
+        _WATER_CACHE[key] = out
+    return _WATER_CACHE[key]
+
+
+def apply_water_mask(arrays: dict[str, np.ndarray], wet: np.ndarray | None) -> int:
+    """
+    Set the observed water cells of a fire product to "no fire, certain", in place: p_0 and confidence 1; other
+    probabilities, labels and uncertainty layers 0; quality flags and nodata unchanged. Returns the number of
+    fire-labelled cells removed. Not for smoke, which is real over water.
+    """
+    if wet is None:
+        return 0
+    lab = arrays.get("pred_label")
+    n = int(((lab == 1) & wet).sum()) if lab is not None else 0
+    for name, a in arrays.items():
+        kind = layer_info(name)["product_type"]
+        if kind in ("other", "quality", "discrete_quality", "diagnostic", "uncertainty_representation"):
+            continue
+        one = name == "confidence" or re.match(r"^(p_0|ensemble_mean_p0|ensemble_p0_q\d+|soft_assignment_p0|"
+                                               r"assignment_vote_p0)$", name)
+        a[wet & np.isfinite(a) & (a != OUT_NODATA)] = 1.0 if one else 0.0
+    return n
+
+
 DEFAULT_SEASONS = {"DJF": [12, 1, 2], "MAM": [3, 4, 5], "JJA": [6, 7, 8], "SON": [9, 10, 11]}
 
 
