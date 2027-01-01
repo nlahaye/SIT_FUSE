@@ -45,12 +45,19 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+# imported here, before any thread starts: first imports inside the fitting threads can deadlock
+import sklearn.model_selection  # noqa: F401 - used by experts.py
+from joblib import Parallel, delayed
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score
 
 from sit_fuse.evaluation.reference_eval import evaluate
 from sit_fuse.fusion import align as A
 from sit_fuse.fusion import run_expert_fusion as R
 from sit_fuse.fusion.experts import baseline_predict, make_model, sigmoid
 from sit_fuse.matchups.footprint import INVALID, NEG, POS
+
+VERSION = "v5"   # must match complete_eval.VERSION in sitfuse-firesmoke
 
 LOG = logging.getLogger("heldout")
 CTX = ["age_minutes", "log_gsd_ratio", "own_sd", "qc_restricted", "geoloc_frac", "vza", "sza"]
@@ -68,7 +75,7 @@ def geo_vza(lon, lat, sub_lon):
 def solar_zenith(t, lon, lat):
     """Solar zenith angle (deg), NOAA low-accuracy formula."""
     h = t.hour + t.minute / 60 + t.second / 3600
-    g = 2 * np.pi / 365 * (t.dayofyear - 1 + (h - 12) / 24)
+    g = 2 * np.pi / 365 * (t.day_of_year - 1 + (h - 12) / 24)
     eq = 229.18 * (0.000075 + 0.001868 * np.cos(g) - 0.032077 * np.sin(g) - 0.014615 * np.cos(2 * g)
                    - 0.040849 * np.sin(2 * g))
     dec = (0.006918 - 0.399912 * np.cos(g) + 0.070257 * np.sin(g) - 0.006758 * np.cos(2 * g)
@@ -176,7 +183,6 @@ class PatternPool:
     """One weighted log-linear pool per availability pattern (the form of fuse_multiscale_products.py)."""
 
     def fit(self, M, S, X, y, sample_weight=None):
-        from sklearn.linear_model import LogisticRegression
         w = np.ones(len(y)) if sample_weight is None else sample_weight
         av = np.isfinite(M)
         z = np.nansum(M, 1) / np.maximum(av.sum(1), 1)
@@ -254,7 +260,6 @@ class Rule:
 
 
 def ap_weighted(s, y, w):
-    from sklearn.metrics import average_precision_score
     return average_precision_score(y, s, sample_weight=w) if 0 < y.sum() < len(y) else np.nan
 
 
@@ -265,7 +270,6 @@ def lo(p):
 
 
 def _platt(z, y, w):
-    from sklearn.linear_model import LogisticRegression
     sd = z.std() or 1.0
     lr = LogisticRegression(C=1e4, max_iter=500).fit(((z - z.mean()) / sd)[:, None], y, sample_weight=w / w.mean())
     b = float(lr.coef_[0, 0]) / sd
@@ -422,7 +426,6 @@ def score(p, hit, lab):
 
 # ------------------------------------------------------------------ run
 def run_set(cfg, H, gs, grids, n_jobs, out):
-    from joblib import Parallel, delayed
     specs = R.experts_of(cfg)
     names = [s.name for s in specs]
     D, F = load_frames(cfg, H, names, grids)
@@ -433,6 +436,11 @@ def run_set(cfg, H, gs, grids, n_jobs, out):
     pats = {int(k): pattern_name(int(k), names) for k in np.unique(D["pattern"])}
     print(f"{gs}: {len(F)} frames, {len(D['frame']):,} pixels; " +
           ", ".join(f"{c}={n}" for c, n in F.case.value_counts().items()), flush=True)
+    for r in refs:
+        n = {c: tuple(int(((D["case"] == c) & (D[r] == v)).sum()) for v in (POS, NEG)) for c in F.case.unique()}
+        print(f"  {r} positive / negative pixels: " + ", ".join(f"{c}={a:,}/{b:,}" for c, (a, b) in n.items()), flush=True)
+        if not any(a for a, _ in n.values()):
+            LOG.warning("%s: reference %s has no positive pixels on any case", gs, r)
     cur = (H.get("current") or {}).get(gs)
     saved = None
     if cur and os.path.exists(cur):
